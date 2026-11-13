@@ -13,15 +13,17 @@ on:
         type: string
         default: ""
       install:
-        description: Command that installs packages, run after Node and the lockfile's package manager are set up. Empty runs that package manager's frozen install (bun, pnpm or npm) without install scripts; `none` skips installing.
+        description: Command that installs what the reviewer needs, run after Node and the lockfile's package manager are set up (add other tools to $GITHUB_PATH). Empty runs that package manager's frozen install (bun, pnpm or npm) without install scripts; `none` skips installing.
         type: string
         default: ""
       node-version:
         type: string
         default: "22"
     secrets:
+      # Not required: runs from Dependabot or forks get no secrets, and a missing required secret fails the call before
+      # the Plan job can skip them.
       CLAUDE_CODE_OAUTH_TOKEN:
-        required: true
+        required: false
       REVIEW7_READ_TOKEN:
         description: Token with read access to the `read-repos`.
         required: false
@@ -184,19 +186,23 @@ jobs:
           else pm=none; fi
           echo "pm=$pm" >> "$GITHUB_OUTPUT"
           # pnpm's setup takes the version from package.json's packageManager when it names pnpm.
-          if [ "$pm" = pnpm ] && ! jq -e '(.packageManager // "") | startswith("pnpm@")' package.json >/dev/null 2>&1; then
+          if [ "$pm" = pnpm ] && ! jq -e 'has("packageManager")' package.json >/dev/null 2>&1; then
             echo "pnpm-version=10" >> "$GITHUB_OUTPUT"
           fi
+      # A setup that fails (say, packageManager names another tool) leaves the install to fail, and the review goes on.
       - uses: upstash/action-setup@v4
         if: steps.pm.outputs.pm == 'pnpm'
+        continue-on-error: true
         with:
           version: ${{ steps.pm.outputs.pnpm-version }}
           run_install: false
       - uses: oven-sh/setup-bun@v2
         if: steps.pm.outputs.pm == 'bun'
+        continue-on-error: true
       # No package cache, so a PR never writes a cache that other branches restore.
       - uses: actions/setup-node@v4
         if: steps.pm.outputs.pm != '' && steps.pm.outputs.pm != 'none'
+        continue-on-error: true
         with:
           node-version: ${{ inputs.node-version }}
       # A failed install (say, a lockfile the PR forgot to update) still gets a review, without packages.
@@ -206,7 +212,8 @@ jobs:
         env:
           PM: ${{ steps.pm.outputs.pm }}
           INSTALL: ${{ inputs.install }}
-        # The default installs skip install scripts, so no PR code runs outside Claude's sandbox.
+        # The default installs skip install scripts, so no PR code runs outside Claude's sandbox. A custom command
+        # runs whatever it runs here, unsandboxed.
         run: |
           if [ -n "$INSTALL" ]; then bash -c "$INSTALL"; exit; fi
           case "$PM" in
@@ -230,6 +237,7 @@ jobs:
           for r in $REPOS; do
             case "$r" in */*) ;; *) r="${GITHUB_REPOSITORY%/*}/$r" ;; esac
             dir="$RUNNER_TEMP/repos/${r#*/}"
+            [ ! -e "$dir" ] || { echo "::warning::Skipping $r: a repo named ${r#*/} is already checked out."; continue; }
             if git clone --depth 1 --quiet "https://x-access-token:$READ_TOKEN@github.com/$r" "$dir"; then
               git -C "$dir" remote remove origin
             else
@@ -245,7 +253,7 @@ jobs:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           prompt: |
-            Review pull request ${{ github.repository }}#${{ needs.gate.outputs.pr }}. The repository is checked out at the PR's head. In ${{ runner.temp }}/pr are the PR's title, description and comments (`pr.md`), its diff (`pr.diff`), and its earlier inline review threads (`review-threads.jsonl`). The checkout and the diff are at commit ${{ needs.gate.outputs.head }}, and the checkout has full git history. Read-only shallow copies of related repos, at their default branch, are in ${{ runner.temp }}/repos, one folder per repo; if it is empty, none are available. Packages are normally installed (if `node_modules` is missing, the install failed or the repo has none), so you can run the type checker, linter and tests from the package.json scripts and read library source in `node_modules`.
+            Review pull request ${{ github.repository }}#${{ needs.gate.outputs.pr }}. The repository is checked out at the PR's head. In ${{ runner.temp }}/pr are the PR's title, description and comments (`pr.md`), its diff (`pr.diff`), and its earlier inline review threads (`review-threads.jsonl`). The checkout and the diff are at commit ${{ needs.gate.outputs.head }}, and the checkout has full git history. Read-only shallow copies of related repos, at their default branch, are in ${{ runner.temp }}/repos, one folder per repo; if it is empty, none are available. Packages are normally installed (if `node_modules` is missing, the install failed or the repo has none), so you can run the type checker, linter and tests and read library source in `node_modules`.
             ${{ inputs.context }}
             ${{ steps.scope.outputs.focus }}
             A bug counts if any caller or user of the code could hit it, even when no code in the repo does today.
