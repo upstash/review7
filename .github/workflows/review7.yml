@@ -1,0 +1,17 @@
+name: review7
+
+on:
+  pull_request:
+    types: [opened, ready_for_review, reopened, synchronize, labeled]
+
+jobs:
+  review7:
+    # This repo reviews its own PRs with the PR's version of the workflow.
+    uses: ./.github/workflows/review.yml
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+      statuses: write
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

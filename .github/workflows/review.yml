@@ -1,0 +1,319 @@
+name: review7
+
+# Reviews a pull request with Claude. Call it from a repo's pull_request workflow; see the README for the caller.
+on:
+  workflow_call:
+    inputs:
+      context:
+        description: What the reviewer should know about this repo, such as what the related repos are and which commands check the code.
+        type: string
+        default: ""
+      read-repos:
+        description: Space-separated repos to give the reviewer read-only copies of, as `name` (same owner) or `owner/name`. Needs the REVIEW7_READ_TOKEN secret.
+        type: string
+        default: ""
+      install:
+        description: Command that installs packages, run after Node and the lockfile's package manager are set up. Empty runs that package manager's frozen install (bun, pnpm or npm) without install scripts; `none` skips installing.
+        type: string
+        default: ""
+      node-version:
+        type: string
+        default: "22"
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        required: true
+      REVIEW7_READ_TOKEN:
+        description: Token with read access to the `read-repos`.
+        required: false
+
+jobs:
+  # Decides whether and how to review. A PR gets a full review when it opens, leaves draft or is reopened, and when
+  # someone adds the `review7` label, which is removed again right away. A push gets a re-review of its new commits only.
+  gate:
+    name: Plan
+    if: github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'review7')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      run: ${{ steps.g.outputs.run }}
+      pr: ${{ steps.g.outputs.pr }}
+      head: ${{ steps.g.outputs.head }}
+      base: ${{ steps.g.outputs.base }}
+      full: ${{ steps.g.outputs.full }}
+    steps:
+      - id: g
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTION: ${{ github.event.action }}
+          PR: ${{ github.event.pull_request.number }}
+          EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
+          head=$(jq -r .head.sha <<<"$pr")
+          run=true full=true
+          [ "$ACTION" = labeled ] && { gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/review7" >/dev/null 2>&1 || true; }
+          # Fork PRs never get the secrets. Bot PRs and bot events (dependabot, changesets) are skipped, and so are drafts
+          # unless the label asked for a review. A push that is no longer the head has a newer run.
+          { [ "$(jq -r .head.repo.full_name <<<"$pr")" != "$GITHUB_REPOSITORY" ] || [ "$SENDER_TYPE" = Bot ] || [ "$(jq -r .user.type <<<"$pr")" = Bot ] ||
+            { [ "$(jq -r .draft <<<"$pr")" = true ] && [ "$ACTION" != labeled ]; } || [ "$head" != "$EVENT_HEAD" ]; } && run=false
+          if [ "$ACTION" = synchronize ]; then
+            full=false
+            # The rating covers the reviewed commits only. A reviewed push gets a new one from its re-review; a push that
+            # won't be reviewed (draft, bot) loses it. A stale push leaves it to the newer push's run.
+            if [ "$run" = false ] && [ "$head" = "$EVENT_HEAD" ]; then
+              for t in light normal deep; do
+                gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/review:%20$t" >/dev/null 2>&1 || true
+              done
+            fi
+          fi
+          { echo "run=$run"; echo "pr=$PR"; echo "head=$head"; echo "base=$(jq -r .base.sha <<<"$pr")"; echo "full=$full"; } >> "$GITHUB_OUTPUT"
+
+  review:
+    name: Review
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      result: ${{ steps.review.outputs.structured_output || steps.scope.outputs.carry }}
+    # One review per PR at a time; a newer request waits and replaces any older waiting one, so a burst of pushes
+    # costs at most two reviews. Runs that won't review get their own group so they never displace a waiting review.
+    concurrency: review7-${{ needs.gate.outputs.run == 'true' && needs.gate.outputs.pr || github.run_id }}
+    env:
+      # Strips the Claude token and runner secrets from the reviewer's shell and runs it in its own PID namespace.
+      # The job's GITHUB_TOKEN stays available so the reviewer can use gh.
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: read
+      # Reads the "review7: reviewed" marks; a private repo returns nothing without it.
+      statuses: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.gate.outputs.head }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Writes the PR's text, diff and earlier review threads for the reviewer. On a push it also finds the last
+      # reviewed commit (marked by the "review7: reviewed" status) and writes the PR's own commits since then, leaving
+      # out merges and commits from the base branch; with none, the rest of the job is skipped. Without a reviewed
+      # commit, or after a rebase that dropped it, the review covers the whole PR.
+      - name: Fetch the PR for the reviewer
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.gate.outputs.pr }}
+          BASE: ${{ needs.gate.outputs.base }}
+          HEAD: ${{ needs.gate.outputs.head }}
+          FULL: ${{ needs.gate.outputs.full }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/pr"
+          cd "$RUNNER_TEMP/pr"
+          {
+            # Explicit fields: the default view also reads check runs, which this token can't on a private repo.
+            gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json number,title,author,baseRefName,headRefName,body --template '# {{.title}} (#{{.number}})
+          author: {{.author.login}}, {{.headRefName}} into {{.baseRefName}}
+
+          {{.body}}
+          '
+            printf '\n## Comments\n'
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate --jq ".[] | \"\n### \(.user.login)\n\(.body)\""
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" --paginate --jq ".[] | select(.body != \"\") | \"\n### \(.user.login) (review)\n\(.body)\""
+          } > pr.md
+          gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY#*/}" -F pr="$PR" -f query='
+            query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
+              reviewThreads(last: 100) { nodes { isResolved path line comments(first: 30) { nodes { databaseId author { login } body } } } } } } }' \
+            --jq '.data.repository.pullRequest.reviewThreads.nodes[] | {id: .comments.nodes[0].databaseId, resolved: .isResolved, path, line, comments: [.comments.nodes[] | {user: .author.login, body}]}' > review-threads.jsonl
+          gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" -H "Accept: application/vnd.github.diff" > pr.diff ||
+            { echo "The diff is too large to fetch. Changed files:"; gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'; } > pr.diff
+          prev="" skip=false
+          if [ "$FULL" != true ]; then
+            for sha in $(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/commits" --paginate --jq '.[].sha' | tac); do
+              if gh api "repos/$GITHUB_REPOSITORY/commits/$sha/status" --jq '.statuses[].context' | grep -qx 'review7: reviewed'; then prev=$sha; break; fi
+            done
+            [ -n "$prev" ] && ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$prev" "$HEAD" && prev=""
+          fi
+          if [ -n "$prev" ]; then
+            # Merges show only what they changed beyond a clean merge (conflict resolutions, extra edits), so merging
+            # the base branch adds nothing. A base commit missing from the checkout makes this fail; then review it all.
+            if ! git -C "$GITHUB_WORKSPACE" log -p --remerge-diff --reverse "$HEAD" "^$prev" "^$BASE" > new.diff; then
+              prev=""
+            elif [ -z "$(git -C "$GITHUB_WORKSPACE" log -p --remerge-diff --format= "$HEAD" "^$prev" "^$BASE")" ]; then
+              # Nothing new from the PR (a clean merge of the base, or a push back to a reviewed commit): carry the last
+              # rating over to this commit.
+              skip=true
+              rating=$(gh api "repos/$GITHUB_REPOSITORY/commits/$prev/status" --jq '.statuses[] | select(.context == "review7: reviewed") | .description' | sed -n 's/.*review: //p' | head -1)
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              [ -z "$rating" ] || { echo "carry=$(jq -nc --arg m "$rating" --arg p "$prev" '{review: $m, reason: "No new changes from the PR since the review of \($p); rating carried over.", fixed: []}')" >> "$GITHUB_OUTPUT"; }
+            fi
+          fi
+          # The rating covers the reviewed commits only; this review sets a new one.
+          if [ "$skip" = false ]; then
+            for t in light normal deep; do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/review:%20$t" >/dev/null 2>&1 || true
+            done
+          fi
+          [ -z "$prev" ] || echo "focus=This is a re-review after new commits. The last review covered commit $prev, and \`new.diff\` in the same folder has the PR's own commits since then, with their patches. Ask for bugs the new changes introduce, with the whole PR as context." >> "$GITHUB_OUTPUT"
+
+      # Claude Code needs bubblewrap and socat for the isolation above, and refuses to start without them.
+      - name: Install shell isolation
+        if: steps.scope.outputs.skip != 'true'
+        run: |
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends bubblewrap socat && break
+            sleep 5
+          done
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      # Packages let the reviewer typecheck, lint, run tests, and read library source.
+      - name: Pick the package manager
+        id: pm
+        if: steps.scope.outputs.skip != 'true' && inputs.install != 'none'
+        run: |
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then pm=bun
+          elif [ -f pnpm-lock.yaml ]; then pm=pnpm
+          elif [ -f package-lock.json ]; then pm=npm
+          elif [ -f package.json ]; then pm=node
+          else pm=none; fi
+          echo "pm=$pm" >> "$GITHUB_OUTPUT"
+          # pnpm's setup takes the version from package.json's packageManager when it names pnpm.
+          if [ "$pm" = pnpm ] && ! jq -e '(.packageManager // "") | startswith("pnpm@")' package.json >/dev/null 2>&1; then
+            echo "pnpm-version=10" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: upstash/action-setup@v4
+        if: steps.pm.outputs.pm == 'pnpm'
+        with:
+          version: ${{ steps.pm.outputs.pnpm-version }}
+          run_install: false
+      - uses: oven-sh/setup-bun@v2
+        if: steps.pm.outputs.pm == 'bun'
+      # No package cache, so a PR never writes a cache that other branches restore.
+      - uses: actions/setup-node@v4
+        if: steps.pm.outputs.pm != '' && steps.pm.outputs.pm != 'none'
+        with:
+          node-version: ${{ inputs.node-version }}
+      # A failed install (say, a lockfile the PR forgot to update) still gets a review, without packages.
+      - name: Install packages
+        if: steps.pm.outputs.pm != '' && (steps.pm.outputs.pm != 'none' || inputs.install != '')
+        continue-on-error: true
+        env:
+          PM: ${{ steps.pm.outputs.pm }}
+          INSTALL: ${{ inputs.install }}
+        # The default installs skip install scripts, so no PR code runs outside Claude's sandbox.
+        run: |
+          if [ -n "$INSTALL" ]; then bash -c "$INSTALL"; exit; fi
+          case "$PM" in
+            bun) bun install --frozen-lockfile --ignore-scripts ;;
+            pnpm) pnpm install --frozen-lockfile --ignore-scripts ;;
+            npm) npm ci --ignore-scripts ;;
+            node) echo "No lockfile; reviewing without packages." ;;
+          esac
+
+      # Read-only copies of related repos, so the reviewer can check contracts across them. Skipped when the token
+      # secret is missing or a clone fails; the token is removed from the clones' git config.
+      - name: Check out related repos
+        if: steps.scope.outputs.skip != 'true'
+        env:
+          READ_TOKEN: ${{ secrets.REVIEW7_READ_TOKEN }}
+          REPOS: ${{ inputs.read-repos }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/repos"
+          [ -n "$REPOS" ] || exit 0
+          [ -n "$READ_TOKEN" ] || { echo "::warning::REVIEW7_READ_TOKEN is not set; reviewing without $REPOS."; exit 0; }
+          for r in $REPOS; do
+            case "$r" in */*) ;; *) r="${GITHUB_REPOSITORY%/*}/$r" ;; esac
+            dir="$RUNNER_TEMP/repos/${r#*/}"
+            if git clone --depth 1 --quiet "https://x-access-token:$READ_TOKEN@github.com/$r" "$dir"; then
+              git -C "$dir" remote remove origin
+            else
+              echo "::warning::Could not clone $r; reviewing without it."
+              rm -rf "$dir"
+            fi
+          done
+
+      - id: review
+        if: steps.scope.outputs.skip != 'true'
+        uses: anthropics/claude-code-action@6d5ae526d25ce88daa2200be073e1a373167f064 # v1.0.265
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            Review pull request ${{ github.repository }}#${{ needs.gate.outputs.pr }}. The repository is checked out at the PR's head. In ${{ runner.temp }}/pr are the PR's title, description and comments (`pr.md`), its diff (`pr.diff`), and its earlier inline review threads (`review-threads.jsonl`). The checkout and the diff are at commit ${{ needs.gate.outputs.head }}, and the checkout has full git history. Read-only shallow copies of related repos, at their default branch, are in ${{ runner.temp }}/repos, one folder per repo; if it is empty, none are available. Packages are normally installed (if `node_modules` is missing, the install failed or the repo has none), so you can run the type checker, linter and tests from the package.json scripts and read library source in `node_modules`.
+            ${{ inputs.context }}
+            ${{ steps.scope.outputs.focus }}
+            A bug counts if any caller or user of the code could hit it, even when no code in the repo does today.
+
+            1. Spawn a fresh `bug-finder` subagent in the foreground and ask it for bugs this PR introduces. Tell it where the files are and what counts as a bug.
+            2. Check each finding yourself: read the code and the installed packages' source, and run things when that settles it. Drop the ones you can show are wrong, pre-existing, or style, or that an earlier review thread on this PR already raised. Keep the ones you still can't settle as questions, unless the PR description already says the behavior is intended.
+            3. Post each kept finding with `mcp__github_inline_comment__create_inline_comment` (`confirmed: true`, `commit_id: ${{ needs.gate.outputs.head }}`) on a RIGHT-side line inside a diff hunk, the closest one to the problem. When the same mistake appears in several places, post it once and list every place, so the author fixes them all. For a bug: its severity, the scenario that breaks, and the fix; use a suggestion block only when committing it fixes the issue entirely. For a question: start with "Question:", then say what breaks if the assumption is wrong and what would confirm it. With no kept findings, post nothing.
+            4. Rate how much human review this PR still needs, as its `review` field. Judge the change itself, not the area it touches: how badly things break if it is subtly wrong, how easily a reader can see it is right, and how much of it the type checker, tests and your own checks already cover. `light`: a quick look is enough, as for a version bump, a one-line CI tweak, copy, or a small fix that is plainly right. `normal`: someone should read it through. `deep`: someone needs to understand it fully and try it, as for a new login or billing flow, deleting data, a migration, or a CI change that handles secrets or deploys. Any open high-severity finding makes it `deep`. Put the deciding reason in one sentence in `reason`.
+            5. In `fixed`, list the `id` of each unresolved thread in `review-threads.jsonl` started by `github-actions` whose problem the code at this commit no longer has. Leave out any you aren't sure of.
+          claude_args: |
+            --model claude-opus-5-5
+            --effort high
+            --json-schema '{"type":"object","properties":{"review":{"type":"string","enum":["light","normal","deep"]},"reason":{"type":"string"},"fixed":{"type":"array","items":{"type":"integer"}}},"required":["review","reason","fixed"],"additionalProperties":false}'
+            --add-dir ${{ runner.temp }}/repos
+            --add-dir ${{ runner.temp }}/pr
+            --allowedTools "Bash,Agent,mcp__github_inline_comment__create_inline_comment"
+            --agents '{"bug-finder":{"description":"Finds bugs a pull request introduces and reports them; posts nothing.","prompt":"You review a pull request by another author and report findings to the agent that asked. You cannot post to GitHub.","tools":["Read","Bash"],"model":"opus","effort":"high"}}'
+
+      # The action can end green with no result (an expired token, a usage limit, a subagent cut off), which would
+      # otherwise skip recording without a trace.
+      - if: steps.review.outcome == 'success' && steps.review.outputs.structured_output == ''
+        run: |
+          echo "::error::The review ended without a result, so nothing was recorded. An expired token or a usage limit can cause this; see the review step's log."
+          exit 1
+
+  # Records a finished review in a job that runs no PR code, so the reviewer's shell never holds these permissions:
+  # marks the reviewed commit, so the next push is reviewed from there; resolves the reviewer's own threads it judged
+  # fixed (GitHub requires write access to the code for that); and labels the PR "review: light|normal|deep" (how much
+  # human review it needs, like the risk tiers in Anthropic's own review flow), with the reason in the job summary.
+  # The model's output is read as data.
+  finish:
+    name: Record
+    needs: [gate, review]
+    if: needs.review.outputs.result != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.gate.outputs.pr }}
+          HEAD: ${{ needs.gate.outputs.head }}
+          OUT: ${{ needs.review.outputs.result }}
+        run: |
+          rating=$(jq -r .review <<<"$OUT")
+          case "$rating" in light) color=0e8a16 ;; normal) color=fbca04 ;; deep) color=d93f0b ;; *) exit 1 ;; esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=success -f context="review7: reviewed" -f description="Reviewed this commit; review: $rating" >/dev/null
+          gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY#*/}" -F pr="$PR" -f query='
+            query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
+              reviewThreads(last: 100) { nodes { id isResolved comments(first: 1) { nodes { databaseId author { login } } } } } } } }' \
+            --jq '.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) | select(.comments.nodes[0].author.login == "github-actions") | "\(.comments.nodes[0].databaseId) \(.id)"' > threads.txt
+          for id in $(jq -r '.fixed[]' <<<"$OUT"); do
+            thread=$(awk -v id="$id" '$1 == id { print $2 }' threads.txt)
+            [ -n "$thread" ] || continue
+            gh api graphql -f id="$thread" -f query='mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { id } } }' >/dev/null
+            echo "Resolved fixed thread $id."
+          done
+          # A newer push has its own review, which sets the label for the newer commits.
+          [ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)" = "$HEAD" ] || { echo "PR moved past $HEAD; not labeling." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          gh api "repos/$GITHUB_REPOSITORY/labels/review:%20$rating" >/dev/null 2>&1 ||
+            gh api "repos/$GITHUB_REPOSITORY/labels" -f name="review: $rating" -f color=$color -f description="How much human review this PR needs, rated by review7" >/dev/null || true
+          for old in light normal deep; do
+            [ "$old" = "$rating" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/review:%20$old" >/dev/null 2>&1 || true
+          done
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" -f "labels[]=review: $rating" >/dev/null
+          # The label people add to ask for a full review again.
+          gh api "repos/$GITHUB_REPOSITORY/labels/review7" >/dev/null 2>&1 ||
+            gh api "repos/$GITHUB_REPOSITORY/labels" -f name=review7 -f color=5319e7 -f description="Add to get a full review7 review again" >/dev/null || true
+          { echo "**Review: $rating**"; echo; jq -r .reason <<<"$OUT"; } >> "$GITHUB_STEP_SUMMARY"
