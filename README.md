@@ -6,13 +6,15 @@ On each PR it:
 
 - **Reviews the whole PR** when it opens, leaves draft or is reopened, and whenever someone adds the `review7` label (the label comes straight back off).
 - **Re-reviews only the new commits** after each push. Merges from the base branch don't count; a push with nothing new keeps the last rating.
-- **Posts bugs as inline comments**, plus questions it couldn't settle. A fresh subagent hunts for bugs; the main agent checks each one (reading code and library source, running the type checker, linter and tests) and drops the wrong ones. It never repeats an earlier thread.
+- **Posts bugs as inline comments**, plus questions it couldn't settle. A fresh subagent hunts for bugs; the main agent checks each one (reading code and library source, running the type checker, linter and tests) and drops the wrong ones. It is told not to repeat an earlier thread.
 - **Resolves its own comments** once a push fixes them.
 - **Labels the PR** `review: light`, `review: normal` or `review: deep`: how much human review it still needs. The reason is in the run summary.
 
 It skips drafts, bots and fork PRs, and never blocks a merge.
 
 ## Add it to a repo
+
+Only private repos in the upstash org can call it: GitHub doesn't let a public repo use a workflow from a private one.
 
 `.github/workflows/review7.yml`:
 
@@ -50,7 +52,7 @@ Inputs:
 | `context` | | Text added to the reviewer's prompt: what the related repos are, which commands check the code. |
 | `read-repos` | | Repos the reviewer gets read-only copies of, space-separated (`name` in the same org, or `owner/name`). |
 | `install` | from the lockfile | Install command, run after Node and the root lockfile's package manager (if any) are set up. By default bun, pnpm or npm does a frozen install without install scripts; `none` skips it. For other tools (Deno, a lockfile in a subfolder), install them here and add their bin folder to `$GITHUB_PATH`. |
-| `node-version` | `22` | |
+| `node-version` | `22` | Node version for the install and the reviewer's checks. |
 
 Secrets:
 

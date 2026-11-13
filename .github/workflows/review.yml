@@ -17,6 +17,7 @@ on:
         type: string
         default: ""
       node-version:
+        description: Node version for the install and the reviewer's checks.
         type: string
         default: "22"
     secrets:
@@ -209,9 +210,11 @@ jobs:
           elif [ -f package.json ]; then pm=node
           else pm=none; fi
           echo "pm=$pm" >> "$GITHUB_OUTPUT"
-          # pnpm's setup takes the version from package.json's packageManager when it names pnpm.
+          # pnpm's setup takes the version from package.json's packageManager when it names pnpm. Without one, use the
+          # newest pnpm that reads the lockfile: 8 for lockfile v6, 10 for v9.
           if [ "$pm" = pnpm ] && ! jq -e 'has("packageManager")' package.json >/dev/null 2>&1; then
-            echo "pnpm-version=10" >> "$GITHUB_OUTPUT"
+            if grep -q "^lockfileVersion: '\?6" pnpm-lock.yaml; then v=8; else v=10; fi
+            echo "pnpm-version=$v" >> "$GITHUB_OUTPUT"
           fi
       # A setup that fails (say, packageManager names another tool) leaves the install to fail, and the review goes on.
       - uses: upstash/action-setup@v4
@@ -220,10 +223,12 @@ jobs:
         with:
           version: ${{ steps.pm.outputs.pnpm-version }}
           run_install: false
+      # No binary cache: Claude's step later replaces this bun, so the cache would save the wrong one.
       - uses: oven-sh/setup-bun@v2
         if: steps.pm.outputs.pm == 'bun'
         continue-on-error: true
-      # No package cache, so a PR never writes a cache that other branches restore.
+        with:
+          no-cache: true
       - uses: actions/setup-node@v4
         if: steps.scope.outputs.skip != 'true'
         continue-on-error: true
