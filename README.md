@@ -49,7 +49,7 @@ Inputs:
 |---|---|---|
 | `context` | | Text added to the reviewer's prompt: what the related repos are, which commands check the code. |
 | `read-repos` | | Repos the reviewer gets read-only copies of, space-separated (`name` in the same org, or `owner/name`). |
-| `install` | from the lockfile | Install command. By default bun, pnpm or npm does a frozen install without install scripts; `none` skips it. |
+| `install` | from the lockfile | Install command, run after Node and the root lockfile's package manager are set up. By default bun, pnpm or npm does a frozen install without install scripts; `none` skips it. For other tools (Deno, a lockfile in a subfolder), install them here and add their bin folder to `$GITHUB_PATH`. |
 | `node-version` | `22` | |
 
 Secrets:
@@ -60,4 +60,5 @@ Secrets:
 ## How it stays safe
 
 - The job that runs the model (and PR code, through its shell) can comment on PRs but can't push. Claude Code's isolation strips the Claude token and runner secrets from its shell.
+- A custom `install` runs outside that isolation, so prefer installs without install scripts.
 - Marking reviewed commits, resolving threads and labeling need write access, so they run in a separate job that runs no PR code and reads the model's output as data.
