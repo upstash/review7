@@ -64,12 +64,11 @@ jobs:
             { [ "$(jq -r .draft <<<"$pr")" = true ] && [ "$ACTION" != labeled ]; } || [ "$head" != "$EVENT_HEAD" ]; } && run=false
           if [ "$ACTION" = synchronize ]; then
             full=false
-            # The rating covers the reviewed commits only. A reviewed push gets a new one from its re-review; a push that
-            # won't be reviewed (draft, bot) loses it. A stale push leaves it to the newer push's run.
+            # The effort and risk labels describe the reviewed commit. A reviewed push gets new ones from its re-review; a
+            # push that won't be reviewed (draft, bot) loses them. A stale push leaves them to the newer push's run.
             if [ "$run" = false ] && [ "$head" = "$EVENT_HEAD" ]; then
-              for t in light normal deep; do
-                gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/review:%20$t" >/dev/null 2>&1 || true
-              done
+              gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name | select(test("^(effort|risk): |^review: (light|normal|deep)$")) | @uri' |
+                while read -r l; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/$l" >/dev/null 2>&1 || true; done
             fi
           fi
           { echo "run=$run"; echo "pr=$PR"; echo "head=$head"; echo "base=$(jq -r .base.sha <<<"$pr")"; echo "full=$full"; } >> "$GITHUB_OUTPUT"
@@ -148,18 +147,18 @@ jobs:
               prev=""
             elif [ -z "$(git -C "$GITHUB_WORKSPACE" log -p --remerge-diff --format= "$HEAD" "^$prev" "^$BASE")" ]; then
               # Nothing new from the PR (a clean merge of the base, or a push back to a reviewed commit): carry the last
-              # rating over to this commit.
+              # ratings over to this commit, read back from its status line.
               skip=true
-              rating=$(gh api "repos/$GITHUB_REPOSITORY/commits/$prev/status" --jq '.statuses[] | select(.context == "review7: reviewed") | .description' | sed -n 's/.*review: //p' | head -1)
+              desc=$(gh api "repos/$GITHUB_REPOSITORY/commits/$prev/status" --jq '.statuses[] | select(.context == "review7: reviewed") | .description' | head -1)
               echo "skip=true" >> "$GITHUB_OUTPUT"
-              [ -z "$rating" ] || { echo "carry=$(jq -nc --arg m "$rating" --arg p "$prev" '{review: $m, reason: "No new changes from the PR since the review of \($p); rating carried over.", fixed: []}')" >> "$GITHUB_OUTPUT"; }
+              read -r effort minutes risk < <(sed -nE 's#^Effort ([1-5])/5 \(~([0-9]+) min\), (minimal|low|moderate|high|critical) risk: .*#\1 \2 \3#p' <<<"$desc") || true
+              [ -z "$risk" ] || { echo "carry=$(jq -nc --argjson e "$effort" --argjson m "$minutes" --arg r "$risk" --arg why "${desc#*: }" '{effort: $e, minutes: $m, risk: $r, reason: $why, fixed: []}')" >> "$GITHUB_OUTPUT"; }
             fi
           fi
-          # The rating covers the reviewed commits only; this review sets a new one.
+          # The labels describe the last reviewed commit; this review sets new ones.
           if [ "$skip" = false ]; then
-            for t in light normal deep; do
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/review:%20$t" >/dev/null 2>&1 || true
-            done
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name | select(test("^(effort|risk): |^review: (light|normal|deep)$")) | @uri' |
+                while read -r l; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/$l" >/dev/null 2>&1 || true; done
           fi
           [ -z "$prev" ] || echo "focus=This is a re-review after new commits. The last review covered commit $prev, and \`new.diff\` in the same folder has the PR's own commits since then, with their patches. Ask for bugs the new changes introduce, with the whole PR as context." >> "$GITHUB_OUTPUT"
 
@@ -267,12 +266,15 @@ jobs:
             1. Spawn a fresh `bug-finder` subagent in the foreground and ask it for bugs this PR introduces. Tell it where the files are and what counts as a bug.
             2. Check each finding yourself: read the code and the installed packages' source, and run things when that settles it. Drop the ones you can show are wrong, pre-existing, or style, or that an earlier review thread on this PR already raised. Keep the ones you still can't settle as questions, unless the PR description already says the behavior is intended.
             3. Post each kept finding with `mcp__github_inline_comment__create_inline_comment` (`confirmed: true`, `commit_id: ${{ needs.gate.outputs.head }}`) on a RIGHT-side line inside a diff hunk, the closest one to the problem. When the same mistake appears in several places, post it once and list every place, so the author fixes them all. For a bug: its severity, the scenario that breaks, and the fix; use a suggestion block only when committing it fixes the issue entirely. For a question: start with "Question:", then say what breaks if the assumption is wrong and what would confirm it. With no kept findings, post nothing.
-            4. Rate how much human review this PR still needs, as its `review` field. Judge the change itself, not the area it touches: how badly things break if it is subtly wrong, how easily a reader can see it is right, and how much of it the type checker, tests and your own checks already cover. `light`: a quick look is enough, as for a version bump, a one-line CI tweak, copy, or a small fix that is plainly right. `normal`: someone should read it through. `deep`: someone needs to understand it fully and try it, as for a new login or billing flow, deleting data, a migration, or a CI change that handles secrets or deploys. Any open high-severity finding makes it `deep`. Put the deciding reason in one sentence in `reason`.
+            4. Rate the whole PR as it stands at this commit (on a re-review too, not only the new commits), with three fields:
+               - `effort`: how much effort a person needs to review the PR thoroughly, from 1 to 5: 1 trivial, 2 simple, 3 moderate, 4 complex, 5 very complex. Weigh the files changed, the nature of the changes and the logic's complexity. In `minutes`, estimate how long that review takes.
+               - `risk`: how risky it is to merge the PR as it stands. `minimal`: no risk remains after your review. `low`: mergeable, with limited risk the author should know about or follow up on. `moderate`: a material issue or uncertainty should be resolved before merging, unless the team accepts it. `high`: concrete evidence points to a likely serious failure if it is merged. `critical`: concrete evidence points to severe impact, such as serious security exposure, data loss or a broad outage. Count concrete risk the PR introduces or makes worse (correctness, data integrity, security, availability, runtime and deploy behavior, permissions, how hard it is to roll back), and the parts you could not check. Don't count how important the touched code is, problems that existed before the PR, tradeoffs it makes on purpose, or the mere possibility of bugs nobody found. Any remaining risk makes it at least `low`. A risk from an earlier commit, including an unresolved review thread, counts until a later commit resolves it.
+               - `reason`: one sentence of at most 100 characters on what drives the risk.
             5. In `fixed`, list the `id` of each unresolved thread in `review-threads.jsonl` started by `github-actions` whose problem the code at this commit no longer has. Leave out any you aren't sure of.
           claude_args: |
             --model claude-opus-5-5
             --effort high
-            --json-schema '{"type":"object","properties":{"review":{"type":"string","enum":["light","normal","deep"]},"reason":{"type":"string"},"fixed":{"type":"array","items":{"type":"integer"}}},"required":["review","reason","fixed"],"additionalProperties":false}'
+            --json-schema '{"type":"object","properties":{"effort":{"type":"integer","minimum":1,"maximum":5},"minutes":{"type":"integer","minimum":1},"risk":{"type":"string","enum":["minimal","low","moderate","high","critical"]},"reason":{"type":"string"},"fixed":{"type":"array","items":{"type":"integer"}}},"required":["effort","minutes","risk","reason","fixed"],"additionalProperties":false}'
             --add-dir ${{ runner.temp }}/repos
             --add-dir ${{ runner.temp }}/pr
             --allowedTools "Bash,Agent,mcp__github_inline_comment__create_inline_comment"
@@ -287,9 +289,9 @@ jobs:
 
   # Records a finished review in a job that runs no PR code, so the reviewer's shell never holds these permissions:
   # marks the reviewed commit, so the next push is reviewed from there; resolves the reviewer's own threads it judged
-  # fixed (GitHub requires write access to the code for that); and labels the PR "review: light|normal|deep" (how much
-  # human review it needs, like the risk tiers in Anthropic's own review flow), with the reason in the job summary.
-  # The model's output is read as data.
+  # fixed (GitHub requires write access to the code for that); and labels the PR with its review effort ("effort: 1"
+  # to "effort: 5") and merge risk ("risk: minimal" to "risk: critical"), the scales CodeRabbit uses. The status line
+  # shows both with the reason. The model's output is read as data.
   finish:
     name: Record
     needs: [gate, review]
@@ -306,9 +308,15 @@ jobs:
           HEAD: ${{ needs.gate.outputs.head }}
           OUT: ${{ needs.review.outputs.result }}
         run: |
-          rating=$(jq -r .review <<<"$OUT")
-          case "$rating" in light) color=0e8a16 ;; normal) color=fbca04 ;; deep) color=d93f0b ;; *) exit 1 ;; esac
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=success -f context="review7: reviewed" -f description="Reviewed this commit; review: $rating" >/dev/null
+          effort=$(jq -r .effort <<<"$OUT") minutes=$(jq -r .minutes <<<"$OUT") risk=$(jq -r .risk <<<"$OUT")
+          reason=$(jq -r '.reason | gsub("\\s+"; " ")' <<<"$OUT")
+          case "$effort" in 1) ecolor=c5def5 ;; 2) ecolor=9fc3ef ;; 3) ecolor=74a5e6 ;; 4) ecolor=4a83d6 ;; 5) ecolor=1d5fbf ;; *) exit 1 ;; esac
+          case "$risk" in minimal) rcolor=0e8a16 ;; low) rcolor=9be9a8 ;; moderate) rcolor=fbca04 ;; high) rcolor=d93f0b ;; critical) rcolor=b60205 ;; *) exit 1 ;; esac
+          [[ "$minutes" =~ ^[0-9]+$ ]] || exit 1
+          # GitHub caps a status description at 140 characters.
+          desc="Effort $effort/5 (~$minutes min), $risk risk: $reason"
+          [ ${#desc} -le 140 ] || desc="${desc:0:139}…"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=success -f context="review7: reviewed" -f description="$desc" >/dev/null
           gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY#*/}" -F pr="$PR" -f query='
             query($owner: String!, $name: String!, $pr: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
               reviewThreads(last: 100) { nodes { id isResolved comments(first: 1) { nodes { databaseId author { login } } } } } } } }' \
@@ -321,13 +329,16 @@ jobs:
           done
           # A newer push has its own review, which sets the label for the newer commits.
           [ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .head.sha)" = "$HEAD" ] || { echo "PR moved past $HEAD; not labeling." >> "$GITHUB_STEP_SUMMARY"; exit 0; }
-          gh api "repos/$GITHUB_REPOSITORY/labels/review:%20$rating" >/dev/null 2>&1 ||
-            gh api "repos/$GITHUB_REPOSITORY/labels" -f name="review: $rating" -f color=$color -f description="How much human review this PR needs, rated by review7" >/dev/null || true
-          for old in light normal deep; do
-            [ "$old" = "$rating" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/review:%20$old" >/dev/null 2>&1 || true
-          done
-          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" -f "labels[]=review: $rating" >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/labels/effort:%20$effort" >/dev/null 2>&1 ||
+            gh api "repos/$GITHUB_REPOSITORY/labels" -f name="effort: $effort" -f color=$ecolor -f description="Review effort from 1 (trivial) to 5 (very complex), rated by review7" >/dev/null || true
+          gh api "repos/$GITHUB_REPOSITORY/labels/risk:%20$risk" >/dev/null 2>&1 ||
+            gh api "repos/$GITHUB_REPOSITORY/labels" -f name="risk: $risk" -f color=$rcolor -f description="Risk of merging this PR as it stands, rated by review7" >/dev/null || true
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name | select(test("^(effort|risk): |^review: (light|normal|deep)$")) | @uri' |
+            while read -r l; do
+              [ "$l" = "effort%3A%20$effort" ] || [ "$l" = "risk%3A%20$risk" ] || gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/$l" >/dev/null 2>&1 || true
+            done
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" -f "labels[]=effort: $effort" -f "labels[]=risk: $risk" >/dev/null
           # The label people add to ask for a full review again.
           gh api "repos/$GITHUB_REPOSITORY/labels/review7" >/dev/null 2>&1 ||
             gh api "repos/$GITHUB_REPOSITORY/labels" -f name=review7 -f color=5319e7 -f description="Add to get a full review7 review again" >/dev/null || true
-          { echo "**Review: $rating**"; echo; jq -r .reason <<<"$OUT"; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "**Effort $effort/5 (~$minutes min), $risk risk**"; echo; jq -r .reason <<<"$OUT"; } >> "$GITHUB_STEP_SUMMARY"
