@@ -6,7 +6,7 @@ On each PR it:
 
 - **Reviews the whole PR** when it opens, leaves draft or is reopened, and whenever someone adds the `review7` label (the label comes straight back off).
 - **Re-reviews only the new commits** after each push, looking for bugs they bring in. Merges from the base branch don't count; a push with nothing new keeps the last ratings.
-- **Posts bugs as inline comments**, plus questions it couldn't settle. A fresh subagent hunts for bugs; the main agent checks each one (reading code and library source, running the type checker, linter and tests) and drops the wrong ones. It is told not to repeat an earlier thread.
+- **Posts bugs as inline comments**, plus questions it couldn't settle. A fresh subagent hunts for bugs; the main agent checks each one (reading code and library source, running the type checker, linter and tests) and drops the wrong ones. It is told not to repeat an earlier thread. Each comment opens with a CodeRabbit-style header: severity (🔴 Critical, 🟠 Major, 🟡 Minor, 🔵 Trivial), category (such as 🎯 Functional Correctness) and fix effort (⚡ Quick win, 🏋️ Heavy lift, 🪶 Low value), or ❓ Question for one it couldn't settle.
 - **Resolves its own comments** once a push fixes them.
 - **Rates the whole PR** on CodeRabbit's two scales, as labels and in its "review7: reviewed" check line with a one-sentence reason:
   - `effort: 1` (trivial) to `effort: 5` (very complex): how much work a thorough human review takes, with a minutes estimate in the check line.
