@@ -18,8 +18,6 @@ It skips drafts, bots and fork PRs, and never blocks a merge.
 
 Only private repos in the upstash org can call it: GitHub doesn't let a public repo use a workflow from a private one.
 
-If the root `package.json` declares npm in `packageManager` or `devEngines.packageManager`, commit a root `package-lock.json`. The Codex action enables npm caching even with `install: none`.
-
 `.github/workflows/review7.yml`:
 
 ```yaml
@@ -39,7 +37,7 @@ jobs:
       issues: read
       statuses: write
     secrets:
-      REVIEW7_OPENAI_API_KEY: ${{ secrets.REVIEW7_OPENAI_API_KEY }}
+      REVIEW7_CODEX_SESSION: ${{ secrets.REVIEW7_CODEX_SESSION }}
       # Only with read-repos:
       REVIEW7_READ_TOKEN: ${{ secrets.REVIEW7_READ_TOKEN }}
     with:
@@ -60,12 +58,26 @@ Inputs:
 
 Secrets:
 
-- `REVIEW7_OPENAI_API_KEY`: an OpenAI API key with access to `gpt-6.3-astra` in the calling repo. Reviews use that API project, not a ChatGPT subscription.
+- `REVIEW7_CODEX_SESSION`: a time-limited session from a dedicated Codex device login. Reviews use that ChatGPT account’s Codex allowance, not an API key.
 - `REVIEW7_READ_TOKEN`: a fine-grained token with read-only Contents access to the `read-repos`.
+
+## Device login
+
+On a trusted host, use a separate login, not your interactive Codex session:
+
+```sh
+export CODEX_HOME="$HOME/.local/share/review7-codex"
+install -d -m 700 "$CODEX_HOME"
+codex login --device-auth
+```
+
+Run `python3 sync-session.py --sync upstash/review7` on that host for each allowed caller (replace the repo name), initially and then hourly. Use a trusted copy of the script, never code from a PR. The host needs Codex, Python 3 and a `gh` login that can set Actions secrets on the target repo. The script asks Codex to refresh expiring sessions and sends only a non-refreshable session to GitHub. If the device login is revoked, sign in again and repeat the sync.
+
+Only enable this for private repos where everyone who can change Actions workflows is trusted with a temporary session. Never put the host's `auth.json` in GitHub.
 
 ## How it stays safe
 
-- Codex runs in a workspace sandbox without network access or a GitHub token. The Codex action drops sudo and proxies model requests so the shell does not receive the API key.
+- Codex runs in a workspace sandbox without network access or a GitHub token. The shell cannot read the Codex home directory or gain privileges through sudo.
 - Custom installs run outside the sandbox before Codex starts. Only use trusted commands and prefer installs without install scripts.
 - The workflow posts findings before the next review of the same PR starts. The review job can comment but cannot push.
 - A separate job runs no PR code. It reads the ratings as data, marks reviewed commits, resolves the bot's own threads and labels the PR.
