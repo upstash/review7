@@ -188,8 +188,14 @@ jobs:
           echo "prior=$(jq -c --slurpfile threads open.json '$threads[0] + [.[] | select(.body != "") | .id]' reviews.json)" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" -H "Accept: application/vnd.github.diff" > pr.diff ||
             { echo "The diff is too large to fetch. Changed files:"; gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'; } > pr.diff
-          # A rollback can restore a bug whose thread was resolved on a later revision. Even an exact
-          # check on this head is stale after a non-fast-forward push.
+          # Bind each result to the latest history rewrite, not to mutable thread resolutions. A push
+          # immediately following a skipped rollback still sees a different force-push event.
+          # shellcheck disable=SC2016
+          rewrite=$(gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY#*/}" -F pr="$PR" -f query='
+            query($owner:String!, $name:String!, $pr:Int!) { repository(owner:$owner, name:$name) { pullRequest(number:$pr) {
+              timelineItems(last:1, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]) { nodes { ... on HeadRefForcePushedEvent { id } } }
+            } } }' --jq '.data.repository.pullRequest.timelineItems.nodes[0].id // empty')
+          echo "rewrite=$rewrite" >> "$GITHUB_OUTPUT"
           if [ -n "$BEFORE" ] && ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$BEFORE" "$HEAD"; then
             FULL=true
           fi
@@ -202,15 +208,10 @@ jobs:
             done
             [ -n "$prev" ] && ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$prev" "$HEAD" && prev=""
           fi
-          # A rollback run may have been superseded by this push. If a finding from the last reachable
-          # check has since been resolved, that resolution may belong to a discarded commit. Reassess it
-          # before either carrying the check or limiting the review to the new patch.
-          if [ -n "$prev" ] && jq -se 'any(.[]; .resolved)' review-threads.jsonl >/dev/null; then
+          if [ -n "$prev" ]; then
             record=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$check" --jq .external_id)
-            stale=$(jq -s --argjson state "${record#"review7:$PR:"}" '
-              ($state.bugs + $state.questions) as $ids | any(.[]; .resolved and (.id as $id | $ids | index($id) != null))
-            ' review-threads.jsonl)
-            if [ "$stale" = true ]; then prev=""; fi
+            reviewed_rewrite=$(jq -r '.rewrite // empty' <<< "${record#"review7:$PR:"}")
+            if [ "$reviewed_rewrite" != "$rewrite" ]; then prev=""; fi
           fi
           if [ -n "$prev" ]; then
             # Merges show only what they changed beyond a clean merge (conflict resolutions, extra edits), so merging
@@ -411,6 +412,7 @@ jobs:
           OUT: ${{ steps.review.outputs.final-message }}
           PRIOR: ${{ steps.scope.outputs.prior }}
           APPROVED: ${{ steps.scope.outputs.approved }}
+          REWRITE: ${{ steps.scope.outputs.rewrite }}
           UNVERIFIED: ${{ steps.scope.outputs.unverified }}
           HEAD: ${{ needs.gate.outputs.head }}
         with:
@@ -422,6 +424,7 @@ jobs:
             rating.open_bugs = rating.open_bugs.filter(id => remaining.delete(id))
             rating.open_questions = rating.open_questions.filter(id => remaining.delete(id))
             rating.approved = process.env.APPROVED
+            rating.rewrite = process.env.REWRITE
             if (process.env.UNVERIFIED === 'true') rating.needs_human = true
             for (const { path, line, severity, kind, body } of findings) {
               const ids = kind === 'bug' ? rating.open_bugs : rating.open_questions
@@ -492,7 +495,7 @@ jobs:
               summary = prior.output.summary.split('\n').slice(1).join('\n')
             } else {
               const { open_bugs, open_questions, minutes, reason, focus, needs_human, approved } = result
-              state = { bugs: open_bugs, questions: open_questions, human: needs_human, approved }
+              state = { bugs: open_bugs, questions: open_questions, human: needs_human, approved, rewrite: result.rewrite }
               summary = `**Estimated review:** ${minutes} min\n\n${reason}`
               if (focus.trim()) summary += `\n\n**Focus your review on:** ${focus}`
             }

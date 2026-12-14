@@ -251,8 +251,9 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     const burst = `gh() {
       case "$*" in
         *reviews?*) echo '[[]]' ;;
+        *HEAD_REF_FORCE_PUSHED_EVENT*) echo rewrite2 ;;
         *graphql*) echo '{"id":4910314548,"resolved":true}' ;;
-        *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[]}' ;;
+        *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[],"rewrite":"rewrite1"}' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$BEFORE" ;;
         *) : ;;
@@ -264,10 +265,14 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     expect(next).not.toContain('carry=')
     expect(next).not.toContain('focus=')
     expect(next).not.toContain('skip=true')
-    const unrelated = burst.replace('"bugs":[4910314548]', '"bugs":[999]')
+    // Manual resolution without a history rewrite preserves both reuse and incremental reviews.
+    const manual = burst.replace('rewrite2', 'rewrite1').replace('"bugs":[4910314548],"questions":[]', '"bugs":[],"questions":[4910314548]')
     const control = { ...followup, GITHUB_OUTPUT: `${cwd}/control` }
-    execFileSync('bash', ['-ec', `${unrelated}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: control, cwd })
+    execFileSync('bash', ['-ec', `${manual}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: control, cwd })
     expect(readFileSync(control.GITHUB_OUTPUT, 'utf8')).toContain('carry={"check":42}')
+    const changed = { ...control, HEAD: env.HEAD, GITHUB_OUTPUT: `${cwd}/changed` }
+    execFileSync('bash', ['-ec', `${manual}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: changed, cwd })
+    expect(readFileSync(changed.GITHUB_OUTPUT, 'utf8')).toContain(`focus=This is a re-review after new commits. The last review covered commit ${a}`)
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
