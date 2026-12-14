@@ -246,6 +246,28 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     expect(output).not.toContain('skip=true')
     expect(output).not.toContain('focus=')
     expect(output).not.toContain('carry=')
+
+    // The rollback's own run can be skipped if a clean base merge reaches the branch immediately.
+    const burst = `gh() {
+      case "$*" in
+        *reviews?*) echo '[[]]' ;;
+        *graphql*) echo '{"id":4910314548,"resolved":true}' ;;
+        *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[]}' ;;
+        *check-runs*) echo 42 ;;
+        *commits*) echo "$BEFORE" ;;
+        *) : ;;
+      esac
+    }`
+    const followup = { ...rollback, HEAD: clean, BEFORE: a, GITHUB_OUTPUT: `${cwd}/burst` }
+    execFileSync('bash', ['-ec', `${burst}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: followup, cwd })
+    const next = readFileSync(followup.GITHUB_OUTPUT, 'utf8')
+    expect(next).not.toContain('carry=')
+    expect(next).not.toContain('focus=')
+    expect(next).not.toContain('skip=true')
+    const unrelated = burst.replace('"bugs":[4910314548]', '"bugs":[999]')
+    const control = { ...followup, GITHUB_OUTPUT: `${cwd}/control` }
+    execFileSync('bash', ['-ec', `${unrelated}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: control, cwd })
+    expect(readFileSync(control.GITHUB_OUTPUT, 'utf8')).toContain('carry={"check":42}')
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }

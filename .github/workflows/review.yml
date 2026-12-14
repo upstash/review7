@@ -202,6 +202,16 @@ jobs:
             done
             [ -n "$prev" ] && ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$prev" "$HEAD" && prev=""
           fi
+          # A rollback run may have been superseded by this push. If a finding from the last reachable
+          # check has since been resolved, that resolution may belong to a discarded commit. Reassess it
+          # before either carrying the check or limiting the review to the new patch.
+          if [ -n "$prev" ] && jq -se 'any(.[]; .resolved)' review-threads.jsonl >/dev/null; then
+            record=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$check" --jq .external_id)
+            stale=$(jq -s --argjson state "${record#"review7:$PR:"}" '
+              ($state.bugs + $state.questions) as $ids | any(.[]; .resolved and (.id as $id | $ids | index($id) != null))
+            ' review-threads.jsonl)
+            if [ "$stale" = true ]; then prev=""; fi
+          fi
           if [ -n "$prev" ]; then
             # Merges show only what they changed beyond a clean merge (conflict resolutions, extra edits), so merging
             # the base branch adds nothing. A base commit missing from the checkout makes this fail; then review it all.
