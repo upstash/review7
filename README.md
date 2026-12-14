@@ -1,6 +1,6 @@
 # review7
 
-AI pull request review for Upstash repos, using one GPT-6.3 Astra review through Codex at high reasoning effort.
+Pull request review for Upstash repos. Each review runs one GPT-6.3 Astra agent at high reasoning effort. Pass `REVIEW7_OPENAI_API_KEY` to use Freehand. Existing callers that pass only `REVIEW7_CODEX_SESSION` keep using Codex CLI.
 
 On each PR it:
 
@@ -47,7 +47,7 @@ jobs:
       issues: read
       checks: write
     secrets:
-      REVIEW7_CODEX_SESSION: ${{ secrets.REVIEW7_CODEX_SESSION }}
+      REVIEW7_OPENAI_API_KEY: ${{ secrets.REVIEW7_OPENAI_API_KEY }}
       # Only with read-repos:
       REVIEW7_READ_TOKEN: ${{ secrets.REVIEW7_READ_TOKEN }}
     with:
@@ -63,15 +63,18 @@ Inputs:
 |---|---|---|
 | `context` | | Text added to the reviewer's prompt: what the related repos are, which commands check the code. |
 | `read-repos` | | Repos the reviewer gets read-only copies of, space-separated (`name` in the same org, or `owner/name`). |
-| `install` | from the lockfile | Install command, run after Node and the root lockfile's package manager (if any) are set up. By default bun, pnpm or npm does a frozen install without install scripts; `none` skips it. For other tools (Deno, a lockfile in a subfolder), install them here and add their bin folder to `$GITHUB_PATH`. |
+| `install` | from the lockfile | Install command, run after Node and the root lockfile's package manager (if any) are set up. By default bun, pnpm or npm does a frozen install without install scripts; `none` skips it. For other tools (Deno, a lockfile in a subfolder), install them under `$RUNNER_TEMP/tools` and add their bin folder to `$GITHUB_PATH`. Freehand mounts this directory read-only, not every path on the host. |
 | `node-version` | `22` | Node version for the install and the reviewer's checks. |
 
 Secrets:
 
-- `REVIEW7_CODEX_SESSION`: a time-limited session from a dedicated Codex device login. Reviews use that ChatGPT account’s Codex allowance, not an API key.
+- `REVIEW7_OPENAI_API_KEY`: a dedicated OpenAI API key with access to `gpt-6.3-astra` on the Responses API. **This uses API billing, not ChatGPT plan quota.** Only pass it after confirming model access and billing. When both secrets are passed, Freehand takes precedence. Failed Freehand reviews fail the job rather than falling back to Codex.
+- `REVIEW7_CODEX_SESSION` (legacy Codex callers only): a time-limited session from a dedicated Codex device login. Reviews use that ChatGPT account’s Codex allowance, not an API key.
 - `REVIEW7_READ_TOKEN`: a fine-grained token with read-only Contents access to the `read-repos`.
 
-## Device login
+To migrate one caller, add the API key as an Actions secret and pass it in the calling workflow as shown above. Leave the existing Codex session mapping in place during rollout if older PR branches still need it. To switch back, remove the key mapping and pass `REVIEW7_CODEX_SESSION: ${{ secrets.REVIEW7_CODEX_SESSION }}` instead. Never use a Codex session as a Freehand API key.
+
+## Device login (legacy Codex only)
 
 On a trusted host, use a separate login, not your interactive Codex session:
 
@@ -87,7 +90,18 @@ Only enable this for private repos where everyone who can change Actions workflo
 
 ## How it stays safe
 
-- Codex runs in a workspace sandbox without network access or a GitHub token. The shell cannot read the Codex home directory or gain privileges through sudo.
-- Custom installs run outside the sandbox before Codex starts. Only use trusted commands and prefer installs without install scripts.
+- Freehand runs commands through Bubblewrap on Linux, with no network or GitHub token. The checkout is writable for checks, and PR metadata and related repositories are read-only. Each command gets a fresh temporary directory. The agent state and API key stay outside the command environment. The model response must match the review schema before publication.
+- Legacy Codex callers use the Codex workspace sandbox without network access or a GitHub token.
+- Custom installs run outside the sandbox before the reviewer starts. Only use trusted commands and prefer installs without install scripts.
 - The workflow posts findings before the next review of the same PR starts. The review job can comment but cannot push.
 - A separate job runs no PR code. It reads the result as data, publishes the check, resolves the bot's own threads and labels the PR.
+
+## Test locally
+
+`bun test` checks the workflow logic. To also exercise the pinned Freehand runtime and its shell on Linux, install Bubblewrap and run the following with unprivileged user namespaces available. The integration tests replace the OpenAI transport with synthetic responses. They do not need a login or publish any reviews.
+
+```sh
+python3 -m venv /tmp/review7-test
+/tmp/review7-test/bin/python -m pip install freehand-ai==0.1.5 jsonschema==4.25.1
+REVIEW7_FREEHAND_PYTHON=/tmp/review7-test/bin/python bun test
+```

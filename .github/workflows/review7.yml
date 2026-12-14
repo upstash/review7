@@ -16,4 +16,5 @@ jobs:
       issues: read
       checks: write
     secrets:
+      REVIEW7_OPENAI_API_KEY: ${{ secrets.REVIEW7_OPENAI_API_KEY }}
       REVIEW7_CODEX_SESSION: ${{ secrets.REVIEW7_CODEX_SESSION }}
