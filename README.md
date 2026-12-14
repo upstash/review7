@@ -18,6 +18,8 @@ It skips drafts, bots and fork PRs, and never blocks a merge.
 
 Only private repos in the upstash org can call it: GitHub doesn't let a public repo use a workflow from a private one.
 
+If the root `package.json` declares npm in `packageManager` or `devEngines.packageManager`, commit a root `package-lock.json`. The Codex action enables npm caching even with `install: none`.
+
 `.github/workflows/review7.yml`:
 
 ```yaml
