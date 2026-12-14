@@ -123,14 +123,24 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pr"
           cd "$RUNNER_TEMP/pr"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" --paginate --slurp | jq 'add // []' > reviews.json
-          # A review comment is not a decision. A later change request supersedes that reviewer’s approval.
-          approved=$(jq -r '[.[] | select(.user.type == "User" and (.state == "APPROVED" or .state == "CHANGES_REQUESTED"))]
-            | group_by(.user.id) | map(max_by(.submitted_at)) | map(select(.state == "APPROVED")) | max_by(.submitted_at).commit_id // empty' reviews.json)
+          # A dismissal supersedes the earlier decision. Comments do not. Across reviewers, prefer the
+          # newest approved revision in git, not the last submitted review (which can target an older commit).
+          jq -r '[.[] | select(.user.type == "User" and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))]
+            | group_by(.user.id) | map(max_by(.submitted_at)) | .[] | select(.state == "APPROVED") | .commit_id' reviews.json > approvals.txt
+          approved=""
+          if [ -s approvals.txt ]; then
+            approved=$(git -C "$GITHUB_WORKSPACE" rev-list --topo-order "$HEAD" "^$BASE" | grep -Fxm1 -f approvals.txt || true)
+            # Keep an incomparable approval visible so the reviewer can flag a rebase.
+            [ -n "$approved" ] || approved=$(head -1 approvals.txt)
+          fi
+          comparable=false
           if [ -n "$approved" ]; then
             if ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$approved" "$HEAD" ||
                ! git -C "$GITHUB_WORKSPACE" log -p --remerge-diff --reverse "$HEAD" "^$approved" "^$BASE" > since-approval.diff; then
               echo 'The approved revision is no longer comparable. Ask for re-review.' > since-approval.diff
               echo 'unverified=true' >> "$GITHUB_OUTPUT"
+            else
+              comparable=true
             fi
           fi
           echo "approved=$approved" >> "$GITHUB_OUTPUT"
@@ -175,7 +185,12 @@ jobs:
               # Reuse the complete check, not a truncated status description. Reconcile human decisions below.
               skip=true
               echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "carry={\"check\":$check}" >> "$GITHUB_OUTPUT"
+              # Only carry an approval across commits with no additional PR changes.
+              covered=""
+              if [ "$comparable" = true ] && changes=$(git -C "$GITHUB_WORKSPACE" log -p --remerge-diff --format= "$HEAD" "^$approved" "^$BASE") && [ -z "$changes" ]; then
+                covered=$approved
+              fi
+              echo "carry=$(jq -nc --argjson check "$check" --arg covered "$covered" '{check: $check, covered: $covered}')" >> "$GITHUB_OUTPUT"
             fi
           fi
           # The labels describe the last reviewed commit; this review sets new ones.
@@ -403,7 +418,10 @@ jobs:
       !cancelled() && needs.gate.outputs.run == 'true' &&
       (needs.review.outputs.result != '' || github.event_name == 'pull_request_review')
     runs-on: ubuntu-latest
-    concurrency: review7-record-${{ needs.gate.outputs.pr }}
+    # An approval must not displace the only pending result for this head.
+    concurrency:
+      group: review7-record-${{ needs.gate.outputs.pr }}
+      queue: max
     permissions:
       contents: write
       pull-requests: write
@@ -441,7 +459,7 @@ jobs:
               if (!prior) return
               state = JSON.parse(prior.external_id.slice(prefix.length))
               summary = prior.output.summary
-              if (result.check && !state.covered) state.covered = prior.head_sha
+              if (result.check) state.covered = result.covered
             } else {
               const { open_bugs, open_questions, minutes, reason, focus, needs_human, approved, fixed } = result
               state = { bugs: open_bugs, questions: open_questions, human: needs_human, approved }
@@ -475,12 +493,12 @@ jobs:
             // Use each person's last active decision. Comments do not cancel approvals, nor can a bot approve.
             const decisions = new Map()
             for (const r of await github.paginate(pulls.listReviews, { ...pr, per_page: 100 })) {
-              if (r.user?.type === 'User' && ['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) decisions.set(r.user.id, r)
+              if (r.user?.type === 'User' && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) decisions.set(r.user.id, r)
             }
             const reviews = [...decisions.values()]
             const approvals = reviews.filter(r => r.state === 'APPROVED').map(r => r.commit_id)
             const requested = reviews.some(r => r.state === 'CHANGES_REQUESTED')
-            const approved = approvals.includes(head) || (state.covered && approvals.includes(state.covered))
+            const approved = approvals.some(sha => sha === head || sha === state.covered)
             const lostApproval = state.approved && !approvals.includes(state.approved)
             const fixes = state.bugs > 0 || requested
             const human = state.questions > 0 || (!approved && (state.human || lostApproval))

@@ -27,9 +27,9 @@ function fixture() {
       },
       checks: {
         listForRef: ({ ref }) => ({ data: { check_runs: checks.filter(c => c.head_sha === ref) } }),
-        get: ({ check_run_id }) => ({ data: checks[check_run_id] }),
-        create: c => checks.push({ ...c, app: { slug: 'github-actions' }, id: checks.length }),
-        update: c => Object.assign(checks[c.check_run_id], c),
+        get: ({ check_run_id }) => ({ data: checks[check_run_id - 1] }),
+        create: c => checks.push({ ...c, app: { slug: 'github-actions' }, id: checks.length + 1 }),
+        update: c => Object.assign(checks[c.check_run_id - 1], c),
       },
     },
     paginate: (fn, args) => fn(args),
@@ -112,8 +112,27 @@ test('clean pushes carry complete summary; stale events and missing reviews do n
   const prior = await run({ needs_human: true })
   reviews.push(approval)
   pr.head.sha = 'b'
-  const carried = await run({ check: prior.id })
+  const carried = await run({ check: prior.id, covered: 'a' })
   expect(carried.output.summary).toEqual(prior.output.summary)
   expect(carried.conclusion).toBe('success')
   expect(checks).toHaveLength(3)
+})
+
+test('approval on an intermediate clean merge covers the next clean merge', async () => {
+  const { run, pr, reviews, checks } = fixture()
+  await run({ needs_human: true })
+  const a = checks.at(-1)
+  pr.head.sha = 'b'
+  const b = await run({ check: a.id })
+  reviews.push({ ...approval, commit_id: 'b' })
+  await run()
+  pr.head.sha = 'c'
+  const c = await run({ check: b.id, covered: 'b' })
+  expect(c.conclusion).toBe('success')
+})
+
+test('dismissing an approval does not resurrect a superseded change request', async () => {
+  const { run, reviews } = fixture()
+  reviews.push({ ...approval, state: 'CHANGES_REQUESTED' }, { ...approval, state: 'DISMISSED' })
+  expect((await run({ needs_human: true })).output.title).toBe('Human review required')
 })
