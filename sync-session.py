@@ -39,14 +39,14 @@ def refresh():
             for line in server.stdout:
                 reply = json.loads(line)
                 if reply.get('id') == request_id:
-                    if 'result' not in reply:
-                        break
-                    return
-            raise SystemExit('Codex refresh failed; check the dedicated device login.')
+                    return 'result' in reply
+            return False
 
         try:
-            request('initialize', {'clientInfo': {'name': 'review7', 'version': '1'}}, 1)
+            if not request('initialize', {'clientInfo': {'name': 'review7', 'version': '1'}}, 1):
+                raise SystemExit('Could not initialize Codex.')
             request('initialized', {}, None)
+            # Routing can fail after Codex persists the refresh. Check the file, not the RPC result.
             request('account/read', {'refreshToken': True}, 2)
         finally:
             server.terminate()
@@ -55,8 +55,11 @@ def refresh():
 def sync(repo):
     auth, expiry = load_session()
     if expiry - time.time() < 3 * 3600:
+        previous_expiry = expiry
         refresh()
         auth, expiry = load_session()
+        if expiry <= previous_expiry:
+            raise SystemExit('Codex did not renew the session; check the dedicated device login.')
     if expiry - time.time() < 3600:
         raise SystemExit('No fresh session; check the dedicated device login.')
     # Whitelist the fields Codex needs. Do not copy the host login or any API keys.
