@@ -1,12 +1,12 @@
 # review7
 
-AI pull request review for Upstash repos, on Claude Opus through Claude Code.
+AI pull request review for Upstash repos, using one GPT-6.3 Astra review through Codex at high reasoning effort.
 
 On each PR it:
 
 - **Reviews the whole PR** when it opens, leaves draft or is reopened, and whenever someone adds the `review7` label (the label comes straight back off).
 - **Re-reviews only the new commits** after each push, looking for bugs they bring in. Merges from the base branch don't count; a push with nothing new keeps the last ratings.
-- **Posts bugs as inline comments**, plus questions it couldn't settle. A fresh subagent hunts for bugs; the main agent checks each one (reading code and library source, running the type checker, linter and tests) and drops the wrong ones. It is told not to repeat an earlier thread.
+- **Posts bugs as inline comments**, plus questions it couldn't settle. The reviewer can read library source and run local checks. It is asked not to repeat earlier threads. If GitHub rejects an inline location, the finding goes in a PR review instead.
 - **Resolves its own comments** once a push fixes them.
 - **Rates the whole PR** on CodeRabbit's two scales, as labels and in its "review7: reviewed" check line with a one-sentence reason:
   - `effort: 1` (trivial) to `effort: 5` (very complex): how much work a thorough human review takes, with a minutes estimate in the check line.
@@ -37,7 +37,7 @@ jobs:
       issues: read
       statuses: write
     secrets:
-      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      REVIEW7_OPENAI_API_KEY: ${{ secrets.REVIEW7_OPENAI_API_KEY }}
       # Only with read-repos:
       REVIEW7_READ_TOKEN: ${{ secrets.REVIEW7_READ_TOKEN }}
     with:
@@ -58,11 +58,11 @@ Inputs:
 
 Secrets:
 
-- `CLAUDE_CODE_OAUTH_TOKEN`: from `claude setup-token`. Reviews count against that account's Claude usage.
+- `REVIEW7_OPENAI_API_KEY`: an OpenAI API key with access to `gpt-6.3-astra` in the calling repo. Reviews use that API project, not a ChatGPT subscription.
 - `REVIEW7_READ_TOKEN`: a fine-grained token with read-only Contents access to the `read-repos`.
 
 ## How it stays safe
 
-- The job that runs the model (and PR code, through its shell) can comment on PRs but can't push. Claude Code's isolation strips the Claude token and runner secrets from its shell.
-- A custom `install` runs outside that isolation, before the step that holds the Claude token, so anything it runs (install scripts included) is trusted with that token. Prefer installs without install scripts.
-- Marking reviewed commits, resolving threads and labeling need write access, so they run in a separate job that runs no PR code and reads the model's output as data.
+- Codex runs in a workspace sandbox without network access or a GitHub token. The Codex action drops sudo and proxies model requests so the shell does not receive the API key.
+- Custom installs run outside the sandbox before Codex starts. Only use trusted commands and prefer installs without install scripts.
+- A separate job runs no PR code. It reads the review as data, posts findings, marks reviewed commits, resolves the bot's own threads and labels the PR.
