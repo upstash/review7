@@ -62,7 +62,7 @@ Inputs:
 | Input | Default | What it does |
 |---|---|---|
 | `context` | | Text added to the reviewer's prompt: what the related repos are, which commands check the code. |
-| `read-repos` | | Repos the reviewer gets read-only copies of, space-separated (`name` in the same org, or `owner/name`). |
+| `read-repos` | | Private repos the reviewer may fetch, space-separated (`name` in the same org, or `owner/name`). |
 | `install` | from the lockfile | Install command, run after Node and the root lockfile's package manager (if any) are set up. By default bun, pnpm or npm does a frozen install without install scripts; `none` skips it. For other tools (Deno, a lockfile in a subfolder), install them here and add their bin folder to `$GITHUB_PATH`. |
 | `node-version` | `22` | Node version for the install and the reviewer's checks. |
 
@@ -70,6 +70,12 @@ Secrets:
 
 - `REVIEW7_CODEX_SESSION`: a time-limited session from a dedicated Codex device login. Reviews use that ChatGPT account’s Codex allowance, not an API key.
 - `REVIEW7_READ_TOKEN`: a fine-grained token with read-only Contents access to the `read-repos`.
+
+## Related repositories
+
+Astra can call `read-repo(name)` for any public Upstash repo without a token. For private repos, Review7 checks `read-repos` with `git ls-remote` and lists only accessible names in the prompt. Use `context` to describe their roles. A missing token or an unavailable repo does not stop the review.
+
+The tool runs outside the offline shell. It clones only requested repos, keeps Git history and tags, and returns a read-only local path cached for this run. Only explicitly configured repos use the read token. The shell gets neither that token nor network access.
 
 ## Device login
 
