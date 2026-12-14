@@ -88,7 +88,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
-      result: ${{ steps.review.outputs.final-message || steps.scope.outputs.carry }}
+      result: ${{ steps.publish.outputs.result || steps.scope.outputs.carry }}
     # One review per PR at a time; a newer request waits and replaces any older waiting one, so a burst of pushes
     # costs at most two reviews. Runs that won't review get their own group so they never displace a waiting review.
     concurrency: review7-${{ needs.gate.outputs.run == 'true' && needs.gate.outputs.pr || github.run_id }}
@@ -158,7 +158,7 @@ jobs:
               if [ -n "$risk" ]; then
                 skip=true
                 echo "skip=true" >> "$GITHUB_OUTPUT"
-                echo "carry=$(jq -nc --argjson e "$effort" --argjson m "$minutes" --arg r "$risk" --arg why "${desc#*: }" '{effort: $e, minutes: $m, risk: $r, reason: $why, fixed: [], findings: []}')" >> "$GITHUB_OUTPUT"
+                echo "carry=$(jq -nc --argjson e "$effort" --argjson m "$minutes" --arg r "$risk" --arg why "${desc#*: }" '{effort: $e, minutes: $m, risk: $r, reason: $why, fixed: []}')" >> "$GITHUB_OUTPUT"
               else
                 prev=""
               fi
@@ -256,6 +256,16 @@ jobs:
             node) echo "No bun, pnpm or npm lockfile; reviewing without packages." ;;
           esac
 
+      # The Codex action prepends its own Node 24. Keep the caller's toolchain for checks inside the sandbox.
+      - name: Preserve the review PATH
+        if: steps.scope.outputs.skip != 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/review7-codex"
+          {
+            echo 'allow_login_shell = false'
+            printf 'shell_environment_policy.set.PATH = %s\n' "$(jq -Rn --arg path "$PATH" '$path')"
+          } > "$RUNNER_TEMP/review7-codex/config.toml"
+
       - name: Review with Astra
         id: review
         if: steps.scope.outputs.skip != 'true'
@@ -263,6 +273,7 @@ jobs:
         with:
           openai-api-key: ${{ secrets.REVIEW7_OPENAI_API_KEY }}
           codex-version: '0.177.4'
+          codex-home: ${{ runner.temp }}/review7-codex
           model: gpt-6.3-astra
           effort: high
           permission-profile: ':workspace'
@@ -305,26 +316,13 @@ jobs:
           echo "::error::Astra returned no review. Check the API key, model access and usage limits."
           exit 1
 
-  # Records a finished review in a job that runs no PR code, so the reviewer's shell never holds these permissions:
-  # marks the reviewed commit, so the next push is reviewed from there; resolves the reviewer's own threads it judged
-  # fixed (GitHub requires write access to the code for that); and labels the PR with its review effort ("effort: 1"
-  # to "effort: 5") and merge risk ("risk: minimal" to "risk: critical"), the scales CodeRabbit uses. The status line
-  # shows both with the reason. The model's output is read as data.
-  finish:
-    name: Record
-    needs: [gate, review]
-    if: needs.review.outputs.result != ''
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-      statuses: write
-    steps:
+      # Publish before releasing the per-PR lock so a queued review sees these threads.
       - name: Publish findings
         id: publish
+        if: steps.scope.outputs.skip != 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          OUT: ${{ needs.review.outputs.result }}
+          OUT: ${{ steps.review.outputs.final-message }}
           HEAD: ${{ needs.gate.outputs.head }}
         with:
           script: |
@@ -348,11 +346,27 @@ jobs:
               await github.rest.pulls.createReview({ ...pr, event: 'COMMENT', body: fallback.join('\n\n') })
             }
             return rating
+
+  # Records a finished review in a job that runs no PR code, so the reviewer's shell never holds these permissions:
+  # marks the reviewed commit, so the next push is reviewed from there; resolves the reviewer's own threads it judged
+  # fixed (GitHub requires write access to the code for that); and labels the PR with its review effort ("effort: 1"
+  # to "effort: 5") and merge risk ("risk: minimal" to "risk: critical"), the scales CodeRabbit uses. The status line
+  # shows both with the reason. The model's output is read as data.
+  finish:
+    name: Record
+    needs: [gate, review]
+    if: needs.review.outputs.result != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
       - env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ needs.gate.outputs.pr }}
           HEAD: ${{ needs.gate.outputs.head }}
-          OUT: ${{ steps.publish.outputs.result }}
+          OUT: ${{ needs.review.outputs.result }}
           # Counts characters, not bytes, when the status line is cut to length.
           LC_ALL: C.UTF-8
         run: |

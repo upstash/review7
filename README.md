@@ -65,4 +65,5 @@ Secrets:
 
 - Codex runs in a workspace sandbox without network access or a GitHub token. The Codex action drops sudo and proxies model requests so the shell does not receive the API key.
 - Custom installs run outside the sandbox before Codex starts. Only use trusted commands and prefer installs without install scripts.
-- A separate job runs no PR code. It reads the review as data, posts findings, marks reviewed commits, resolves the bot's own threads and labels the PR.
+- The workflow posts findings before the next review of the same PR starts. The review job can comment but cannot push.
+- A separate job runs no PR code. It reads the ratings as data, marks reviewed commits, resolves the bot's own threads and labels the PR.
