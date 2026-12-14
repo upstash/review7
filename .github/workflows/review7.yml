@@ -8,13 +8,10 @@ on:
 
 jobs:
   review7:
-    # This repo reviews its own PRs with the PR's version of the workflow.
-    uses: ./.github/workflows/review.yml
+    # Use the protected workflow authorized for the private runner group.
+    uses: upstash/review7/.github/workflows/review.yml@main
     permissions:
       contents: write
       pull-requests: write
       issues: read
       checks: write
-    secrets:
-      REVIEW7_OPENAI_API_KEY: ${{ secrets.REVIEW7_OPENAI_API_KEY }}
-      REVIEW7_CODEX_SESSION: ${{ secrets.REVIEW7_CODEX_SESSION }}
