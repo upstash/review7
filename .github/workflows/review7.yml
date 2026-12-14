@@ -3,6 +3,8 @@ name: review7
 on:
   pull_request:
     types: [opened, ready_for_review, reopened, synchronize, labeled]
+  pull_request_review:
+    types: [submitted, dismissed]
 
 jobs:
   review7:
@@ -12,6 +14,6 @@ jobs:
       contents: write
       pull-requests: write
       issues: read
-      statuses: write
+      checks: write
     secrets:
       REVIEW7_CODEX_SESSION: ${{ secrets.REVIEW7_CODEX_SESSION }}

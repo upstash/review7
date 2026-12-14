@@ -5,14 +5,22 @@ AI pull request review for Upstash repos, using one GPT-6.3 Astra review through
 On each PR it:
 
 - **Reviews the whole PR** when it opens, leaves draft or is reopened, and whenever someone adds the `review7` label (the label comes straight back off).
-- **Re-reviews only the new commits** after each push, looking for bugs they bring in. Merges from the base branch don't count; a push with nothing new keeps the last ratings.
+- **Re-reviews only the new commits** after each push, looking for bugs they bring in. Merges from the base branch don't count; a push with nothing new reuses the previous check.
 - **Posts bugs as inline comments**, plus questions it couldn't settle. The reviewer can read library source and run local checks. It is asked not to repeat earlier threads. If GitHub rejects an inline location, the finding goes in a PR review instead.
 - **Resolves its own comments** once a push fixes them.
-- **Rates the whole PR** on CodeRabbit's two scales, as labels and in its "review7: reviewed" check line with a one-sentence reason:
-  - `effort: 1` (trivial) to `effort: 5` (very complex): how much work a thorough human review takes, with a minutes estimate in the check line.
-  - `risk: minimal`, `low`, `moderate`, `high` or `critical`: how risky it is to merge as it stands. It counts concrete risk the PR brings in and anything the reviewer couldn't check, not how important the touched code is.
+- **Shows the next action** in a GitHub check named `Review7`. The summary lists outstanding findings, estimated human review minutes, why the change does or does not need another person and where to focus.
 
-It skips drafts, bots and fork PRs, and never blocks a merge.
+Each reviewed PR gets one label, in order of precedence:
+
+| Label | What to do |
+|---|---|
+| `review: needs fixes` | Fix outstanding bugs or address a human change request. |
+| `review: needs human` | Answer an open question, get another person's judgment or re-review an expanded change. |
+| `review: clear` | No outstanding findings or additional review recommended. |
+
+Fixes and human review have a **neutral** check conclusion. Only clear is green. Review7 is advisory: it never approves, dismisses an approval, merges or overrides branch protection. It skips drafts, bots and forks unless a person explicitly requests a review on a same-repo draft with `review7`.
+
+On pushes, Astra sees both the PR changes since the last bot review and the changes since the last active human approval. Fixes within the approved scope need no repeat approval. A broader change, a new risk or an approval that can no longer be compared calls for another look. Approvals, change requests and dismissals update the current head's check and label without running Astra again. Review7 removes its old effort and risk labels from the PR, not unrelated labels.
 
 ## Add it to a repo
 
@@ -26,6 +34,8 @@ name: review7
 on:
   pull_request:
     types: [opened, ready_for_review, reopened, synchronize, labeled]
+  pull_request_review:
+    types: [submitted, dismissed]
 
 jobs:
   review7:
@@ -35,7 +45,7 @@ jobs:
       contents: write
       pull-requests: write
       issues: read
-      statuses: write
+      checks: write
     secrets:
       REVIEW7_CODEX_SESSION: ${{ secrets.REVIEW7_CODEX_SESSION }}
       # Only with read-repos:
@@ -80,4 +90,4 @@ Only enable this for private repos where everyone who can change Actions workflo
 - Codex runs in a workspace sandbox without network access or a GitHub token. The shell cannot read the Codex home directory or gain privileges through sudo.
 - Custom installs run outside the sandbox before Codex starts. Only use trusted commands and prefer installs without install scripts.
 - The workflow posts findings before the next review of the same PR starts. The review job can comment but cannot push.
-- A separate job runs no PR code. It reads the ratings as data, marks reviewed commits, resolves the bot's own threads and labels the PR.
+- A separate job runs no PR code. It reads the result as data, publishes the check, resolves the bot's own threads and labels the PR.
