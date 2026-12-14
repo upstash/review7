@@ -18,7 +18,7 @@ function fixture() {
       pulls: {
         get: () => ({ data: pr }),
         listReviews: () => reviews,
-        createReviewComment: f => comments.push(f),
+        createReviewComment: f => ({ data: { id: 4910314547 + comments.push(f) } }),
       },
       issues: {
         listLabelsOnIssue: () => [...labels].map(name => ({ name })),
@@ -37,7 +37,7 @@ function fixture() {
     graphql(query, { id }) {
       if (id) return resolved.push(id)
       const nodes = ['github-actions', 'alice'].map((login, i) => ({
-        id: `thread${i}`, comments: { nodes: [{ fullDatabaseId: String(4910314548 + i), author: { login } }] },
+        id: `thread${i}`, isResolved: resolved.includes(`thread${i}`), comments: { nodes: [{ fullDatabaseId: String(4910314548 + i), author: { login } }] },
       }))
       return { repository: { pullRequest: { reviewThreads: { nodes, pageInfo: {} } } } }
     },
@@ -228,4 +228,22 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
+})
+
+
+test('resolved findings are reconciled on same-head approval and reopened threads count again', async () => {
+  const { run, reviews, resolved } = fixture()
+  const finding = { kind: 'question', severity: 'low', path: 'a.js', line: 9, body: 'Which behavior?' }
+  expect((await run({ findings: [finding] })).output.title).toBe('Open questions')
+  resolved.push('thread0')
+  reviews.push(approval)
+  const approved = await run()
+  expect(approved.output.summary).toContain('No outstanding issues')
+  expect(approved.conclusion).toBe('success')
+  resolved.pop()
+  expect((await run()).output.title).toBe('Open questions')
+  await run({ open_bugs: [4910314548] })
+  expect((await run()).output.title).toBe('Fixes needed')
+  resolved.push('thread0')
+  expect((await run()).conclusion).toBe('success')
 })

@@ -158,6 +158,8 @@ jobs:
             if ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$approved" "$HEAD" ||
                ! git -C "$GITHUB_WORKSPACE" log -p --remerge-diff --reverse "$HEAD" "^$approved" "^$BASE" > since-approval.diff; then
               echo 'The approved revision is no longer comparable. Ask for re-review.' > since-approval.diff
+              # Even an old check on this exact SHA predates the now-incomparable approval.
+              FULL=true
               echo 'unverified=true' >> "$GITHUB_OUTPUT"
             fi
           fi
@@ -401,20 +403,21 @@ jobs:
             const pr = { ...context.repo, pull_number: context.issue.number, commit_id: process.env.HEAD }
             const remaining = new Set(JSON.parse(process.env.PRIOR))
             for (const id of rating.fixed) remaining.delete(id)
-            rating.open_bugs = rating.open_bugs.filter(id => remaining.delete(id)).length
-            rating.open_questions = rating.open_questions.filter(id => remaining.delete(id)).length
+            rating.open_bugs = rating.open_bugs.filter(id => remaining.delete(id))
+            rating.open_questions = rating.open_questions.filter(id => remaining.delete(id))
             rating.approved = process.env.APPROVED
             if (process.env.UNVERIFIED === 'true') rating.needs_human = true
             const fallback = []
             for (const { path, line, severity, kind, body } of findings) {
-              if (kind === 'bug') rating.open_bugs++
-              else rating.open_questions++
+              const ids = kind === 'bug' ? rating.open_bugs : rating.open_questions
               const text = `**${kind === 'question' ? 'Question: ' : ''}${severity}** · ${body}`
               try {
-                await github.rest.pulls.createReviewComment({ ...pr, path, line, side: 'RIGHT', body: text })
+                const { data } = await github.rest.pulls.createReviewComment({ ...pr, path, line, side: 'RIGHT', body: text })
+                ids.push(data.id)
               } catch (error) {
                 // GitHub rejects locations outside the diff. Keep the finding without losing the others.
                 if (error.status !== 422) throw error
+                ids.push(null) // A review body has no resolvable thread. Reassess it on the next code review.
                 fallback.push(`\`${path}:${line}\` · ${text}`)
               }
             }
@@ -475,31 +478,37 @@ jobs:
               // Rebuild the findings line on every human decision, keeping the estimate, rationale and focus.
               summary = prior.output.summary.split('\n').slice(1).join('\n')
             } else {
-              const { open_bugs, open_questions, minutes, reason, focus, needs_human, approved, fixed } = result
+              const { open_bugs, open_questions, minutes, reason, focus, needs_human, approved } = result
               state = { bugs: open_bugs, questions: open_questions, human: needs_human, approved }
-              if (fixed.length) {
-                const query = `query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
-                  repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
-                    reviewThreads(first:100, after:$cursor) { pageInfo { hasNextPage endCursor }
-                      nodes { id isResolved comments(first:1) { nodes { fullDatabaseId author { login } } } }
-                    }
-                  } }
-                }`
-                let cursor
-                do {
-                  const { repository } = await github.graphql(query, { ...repo, number, cursor })
-                  const { nodes, pageInfo } = repository.pullRequest.reviewThreads
-                  for (const thread of nodes) {
-                    const first = thread.comments.nodes[0]
-                    if (thread.isResolved || first?.author?.login !== 'github-actions' || !fixed.includes(Number(first.fullDatabaseId))) continue
-                    await github.graphql('mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id } } }', { id: thread.id })
-                  }
-                  cursor = pageInfo.hasNextPage && pageInfo.endCursor
-                } while (cursor)
-              }
               summary = `**Estimated review:** ${minutes} min\n\n${reason}`
               if (focus.trim()) summary += `\n\n**Focus your review on:** ${focus}`
             }
+
+            const resolved = new Set()
+            const fixed = result.fixed || []
+            if (fixed.length || state.bugs.length || state.questions.length) {
+              const query = `query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
+                repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
+                  reviewThreads(first:100, after:$cursor) { pageInfo { hasNextPage endCursor }
+                    nodes { id isResolved comments(first:1) { nodes { fullDatabaseId author { login } } } }
+                  }
+                } }
+              }`
+              let cursor
+              do {
+                const { repository } = await github.graphql(query, { ...repo, number, cursor })
+                const { nodes, pageInfo } = repository.pullRequest.reviewThreads
+                for (const thread of nodes) {
+                  const first = thread.comments.nodes[0]
+                  if (thread.isResolved) resolved.add(Number(first?.fullDatabaseId))
+                  if (thread.isResolved || first?.author?.login !== 'github-actions' || !fixed.includes(Number(first.fullDatabaseId))) continue
+                  await github.graphql('mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id } } }', { id: thread.id })
+                }
+                cursor = pageInfo.hasNextPage && pageInfo.endCursor
+              } while (cursor)
+            }
+            const bugs = state.bugs.filter(id => !resolved.has(id)).length
+            const questions = state.questions.filter(id => !resolved.has(id)).length
 
             // Use each person's last active decision. Comments do not cancel approvals, nor can a bot approve.
             const decisions = new Map()
@@ -518,16 +527,16 @@ jobs:
             const approved = covers(head)
             const findings = []
             if (requested) findings.push('Changes requested by a reviewer')
-            if (state.bugs) findings.push(`${state.bugs} issue${state.bugs === 1 ? '' : 's'} to fix`)
-            if (state.questions) findings.push(`${state.questions} open question${state.questions === 1 ? '' : 's'}`)
+            if (bugs) findings.push(`${bugs} issue${bugs === 1 ? '' : 's'} to fix`)
+            if (questions) findings.push(`${questions} open question${questions === 1 ? '' : 's'}`)
             summary = `**Findings:** ${findings.join(', ') || 'No outstanding issues'}  \n${summary}`
             const lostApproval = state.approved && !covers(state.approved)
-            const fixes = state.bugs > 0 || requested
-            const human = state.questions > 0 || (!approved && (state.human || lostApproval))
+            const fixes = bugs > 0 || requested
+            const human = questions > 0 || (!approved && (state.human || lostApproval))
             const label = fixes ? 'review: needs fixes' : human ? 'review: needs human' : 'review: clear'
             let title = 'Routine change'
             if (fixes) title = requested ? 'Changes requested' : 'Fixes needed'
-            else if (human) title = state.questions ? 'Open questions' : state.approved ? 'Re-review required' : 'Human review required'
+            else if (human) title = questions ? 'Open questions' : state.approved ? 'Re-review required' : 'Human review required'
             else if (approved) title = 'Human review complete'
             else if (state.approved) title = 'Previous approval still stands'
 
