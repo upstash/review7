@@ -112,7 +112,7 @@ test('clean pushes carry complete summary; stale events and missing reviews do n
   const prior = await run({ needs_human: true })
   reviews.push(approval)
   pr.head.sha = 'b'
-  const carried = await run({ check: prior.id, covered: 'a' })
+  const carried = await run({ check: prior.id })
   expect(carried.output.summary).toEqual(prior.output.summary)
   expect(carried.conclusion).toBe('success')
   expect(checks).toHaveLength(3)
@@ -127,7 +127,7 @@ test('approval on an intermediate clean merge covers the next clean merge', asyn
   reviews.push({ ...approval, commit_id: 'b' })
   await run()
   pr.head.sha = 'c'
-  const c = await run({ check: b.id, covered: 'b' })
+  const c = await run({ check: b.id })
   expect(c.conclusion).toBe('success')
 })
 
@@ -135,4 +135,33 @@ test('dismissing an approval does not resurrect a superseded change request', as
   const { run, reviews } = fixture()
   reviews.push({ ...approval, state: 'CHANGES_REQUESTED' }, { ...approval, state: 'DISMISSED' })
   expect((await run({ needs_human: true })).output.title).toBe('Human review required')
+})
+
+test('late approvals on equivalent revisions survive another reviewer dismissal', async () => {
+  const { run, pr, reviews } = fixture()
+  const a = await run({ needs_human: true })
+  pr.head.sha = 'b'
+  const b = await run({ check: a.id })
+  expect(b.conclusion).toBe('neutral')
+  reviews.push(approval)
+  expect((await run()).conclusion).toBe('success')
+  reviews.push({ ...approval, user: { type: 'User', id: 3 }, commit_id: 'b' })
+  pr.head.sha = 'c'
+  const c = await run({ check: b.id })
+  reviews[1].state = 'DISMISSED'
+  expect((await run()).conclusion).toBe('success')
+  expect((await run({ check: c.id })).conclusion).toBe('success')
+  reviews[0] = { ...approval, state: 'DISMISSED' }
+  expect((await run()).conclusion).toBe('neutral')
+})
+
+test('the summary reflects human change requests and their resolution', async () => {
+  const { run, reviews } = fixture()
+  await run({})
+  reviews.push({ ...approval, state: 'CHANGES_REQUESTED' })
+  expect((await run()).output.summary).toContain('Changes requested')
+  reviews.push(approval)
+  const { output } = await run()
+  expect(output.summary).toContain('No outstanding issues')
+  expect(output.summary).not.toContain('Changes requested')
 })
