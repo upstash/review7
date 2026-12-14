@@ -10,6 +10,7 @@ const record = script(workflow.jobs.finish.steps[0])
 function fixture() {
   const context = { repo: { owner: 'demo', repo: 'app' }, issue: { number: 7 } }
   const labels = new Set(['other', 'effort: 4', 'risk: high', 'review: light'])
+  const equivalents = {}
   const reviews = [], checks = [], resolved = [], comments = []
   const pr = { head: { sha: 'a' }, state: 'open' }
   const github = {
@@ -36,14 +37,14 @@ function fixture() {
     graphql(query, { id }) {
       if (id) return resolved.push(id)
       const nodes = ['github-actions', 'alice'].map((login, i) => ({
-        id: `thread${i}`, comments: { nodes: [{ databaseId: i + 1, author: { login } }] },
+        id: `thread${i}`, comments: { nodes: [{ fullDatabaseId: String(4910314548 + i), author: { login } }] },
       }))
       return { repository: { pullRequest: { reviewThreads: { nodes, pageInfo: {} } } } }
     },
   }
   const core = { summary: { addRaw: () => ({ write() {} }) } }
   async function run(input, head = pr.head.sha, approved = '') {
-    const env = { ...workflow.env, HEAD: head, APPROVED: approved, PRIOR: '[1,2,3]' }
+    const env = { ...workflow.env, HEAD: head, APPROVED: approved, PRIOR: '[4910314548,2,3]', EQUIVALENTS: JSON.stringify(equivalents) }
     if (input?.check) env.OUT = JSON.stringify(input)
     else if (input) {
       env.OUT = JSON.stringify({ findings: [], open_bugs: [], open_questions: [], needs_human: false,
@@ -53,7 +54,7 @@ function fixture() {
     await record(github, context, { env }, core)
     return checks.at(-1)
   }
-  return { labels, reviews, checks, resolved, comments, pr, run }
+  return { labels, reviews, checks, resolved, comments, pr, run, equivalents }
 }
 
 const approval = { user: { type: 'User', id: 2 }, state: 'APPROVED', commit_id: 'a' }
@@ -92,7 +93,7 @@ test('post-approval fixes keep approval, expanded scope needs a new review', asy
   const { run, reviews, labels, resolved, pr } = fixture()
   reviews.push(approval)
   pr.head.sha = 'b'
-  expect((await run({ fixed: [1, 2] }, 'b', 'a')).output.title).toBe('Previous approval still stands')
+  expect((await run({ fixed: [4910314548, 4910314549] }, 'b', 'a')).output.title).toBe('Previous approval still stands')
   expect(resolved).toEqual(['thread0'])
   expect((await run({ needs_human: true }, 'b', 'a')).output.title).toBe('Re-review required')
   reviews.push({ ...approval, state: 'CHANGES_REQUESTED' })
@@ -104,7 +105,8 @@ test('post-approval fixes keep approval, expanded scope needs a new review', asy
 })
 
 test('clean pushes carry complete summary; stale events and missing reviews do nothing', async () => {
-  const { run, checks, reviews, pr } = fixture()
+  const { run, checks, reviews, pr, equivalents } = fixture()
+  equivalents.b = 'a'
   await run()
   await run({}, 'obsolete')
   expect(checks).toHaveLength(0)
@@ -119,7 +121,8 @@ test('clean pushes carry complete summary; stale events and missing reviews do n
 })
 
 test('approval on an intermediate clean merge covers the next clean merge', async () => {
-  const { run, pr, reviews, checks } = fixture()
+  const { run, pr, reviews, checks, equivalents } = fixture()
+  Object.assign(equivalents, { b: 'a', c: 'b' })
   await run({ needs_human: true })
   const a = checks.at(-1)
   pr.head.sha = 'b'
@@ -138,7 +141,8 @@ test('dismissing an approval does not resurrect a superseded change request', as
 })
 
 test('late approvals on equivalent revisions survive another reviewer dismissal', async () => {
-  const { run, pr, reviews } = fixture()
+  const { run, pr, reviews, equivalents } = fixture()
+  Object.assign(equivalents, { b: 'a', c: 'b' })
   const a = await run({ needs_human: true })
   pr.head.sha = 'b'
   const b = await run({ check: a.id })
@@ -164,4 +168,64 @@ test('the summary reflects human change requests and their resolution', async ()
   const { output } = await run()
   expect(output.summary).toContain('No outstanding issues')
   expect(output.summary).not.toContain('Changes requested')
+})
+
+
+test('equivalence does not depend on a check existing for every intermediate push', async () => {
+  const { run, pr, reviews, equivalents } = fixture()
+  const a = await run({ needs_human: true })
+  Object.assign(equivalents, { b: 'a', c: 'b' })
+  reviews.push({ ...approval, commit_id: 'b' })
+  pr.head.sha = 'c'
+  expect((await run({ check: a.id })).conclusion).toBe('success')
+})
+
+test('an equivalent approval still covers a subsequent in-scope fix', async () => {
+  const { run, pr, reviews, equivalents } = fixture()
+  equivalents.b = 'a'
+  reviews.push(approval, { ...approval, state: 'DISMISSED', user: { type: 'User', id: 3 }, commit_id: 'b' })
+  pr.head.sha = 'c'
+  expect((await run({}, 'c', 'b')).conclusion).toBe('success')
+  expect((await run({ needs_human: true }, 'c', 'b')).conclusion).toBe('neutral')
+})
+
+test('Git recognizes clean base merges, not manual merge edits or new feature branches', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { execFileSync } = await import('node:child_process')
+  const cwd = mkdtempSync(`${tmpdir()}/review7-`)
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+    '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' }).trim()
+  const commit = name => {
+    writeFileSync(`${cwd}/${name}`, name)
+    git('add', name)
+    git('commit', '-qm', name)
+    return git('rev-parse', 'HEAD')
+  }
+  try {
+    git('init', '-q', '-b', 'base')
+    commit('initial')
+    git('switch', '-qc', 'pr')
+    const a = commit('change')
+    git('switch', '-q', 'base')
+    const base = commit('upstream')
+    git('switch', '-q', 'pr')
+    git('merge', '--no-edit', base)
+    const clean = git('rev-parse', 'HEAD')
+    git('switch', '-q', 'base')
+    const updated = commit('upstream2')
+    git('switch', '-q', 'pr')
+    git('merge', '--no-commit', updated)
+    commit('extra')
+    git('switch', '-qc', 'side')
+    commit('feature')
+    git('switch', '-q', 'pr')
+    git('merge', '--no-ff', '--no-edit', 'side')
+    const env = { PATH: process.env.PATH, GITHUB_EVENT_NAME: 'pull_request_review', GITHUB_WORKSPACE: cwd,
+      RUNNER_TEMP: cwd, GITHUB_OUTPUT: `${cwd}/out`, HEAD: git('rev-parse', 'HEAD'), BASE: updated }
+    execFileSync('bash', ['-ec', workflow.jobs.review.steps.find(s => s.id === 'scope').run], { env, cwd })
+    expect(readFileSync(env.GITHUB_OUTPUT, 'utf8')).toBe(`equivalents=${JSON.stringify({ [clean]: a })}\nskip=true\n`)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
 })

@@ -87,14 +87,15 @@ jobs:
   review:
     name: Review
     needs: gate
-    if: needs.gate.outputs.run == 'true' && github.event_name == 'pull_request'
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
       result: ${{ steps.publish.outputs.result || steps.scope.outputs.carry }}
+      equivalents: ${{ steps.scope.outputs.equivalents }}
     # One review per PR at a time; a newer request waits and replaces any older waiting one, so a burst of pushes
     # costs at most two reviews. Runs that won't review get their own group so they never displace a waiting review.
-    concurrency: review7-${{ needs.gate.outputs.run == 'true' && needs.gate.outputs.pr || github.run_id }}
+    concurrency: review7-${{ github.event_name == 'pull_request' && needs.gate.outputs.pr || github.run_id }}
     permissions:
       contents: read
       pull-requests: write
@@ -120,6 +121,26 @@ jobs:
           HEAD: ${{ needs.gate.outputs.head }}
           FULL: ${{ needs.gate.outputs.full }}
         run: |
+          # Compute equivalence from Git, including intermediate pushes that never got a check. A PR commit
+          # is equivalent to its parent only when it has no patch and all other parents are from the base.
+          git -C "$GITHUB_WORKSPACE" log --no-color --reverse --topo-order --remerge-diff --shortstat --format='%H %P' "$HEAD" "^$BASE" > "$RUNNER_TEMP/history"
+          equivalents=$(awk '
+            function record() {
+              if (sha && !changed && parents == 1) print sha, parent
+            }
+            /^[0-9a-f]/ {
+              record(); sha=$1; seen[sha]=1; parents=changed=0
+              for (i=2; i<=NF; i++) if ($i in seen) { parent=$i; parents++ }
+              next
+            }
+            NF { changed=1 }
+            END { record() }
+          ' "$RUNNER_TEMP/history" | jq -Rn '[inputs | split(" ") | {key: .[0], value: .[1]}] | from_entries' -c)
+          echo "equivalents=$equivalents" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = pull_request_review ]; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           mkdir -p "$RUNNER_TEMP/pr"
           cd "$RUNNER_TEMP/pr"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" --paginate --slurp | jq 'add // []' > reviews.json
@@ -157,8 +178,8 @@ jobs:
           # shellcheck disable=SC2016
           gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY#*/}" -F pr="$PR" -f query='
             query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
-              reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved path line comments(first: 30) { nodes { databaseId author { login } body } } } } } } }' --paginate \
-            --jq '.data.repository.pullRequest.reviewThreads.nodes[] | {id: .comments.nodes[0].databaseId, resolved: .isResolved, path, line, comments: [.comments.nodes[] | {user: .author.login, body}]}' > review-threads.jsonl
+              reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved path line comments(first: 30) { nodes { fullDatabaseId author { login } body } } } } } } }' --paginate \
+            --jq '.data.repository.pullRequest.reviewThreads.nodes[] | {id: (.comments.nodes[0].fullDatabaseId | tonumber), resolved: .isResolved, path, line, comments: [.comments.nodes[] | {user: .author.login, body}]}' > review-threads.jsonl
           # Count previous findings by ID, never by model-estimated totals that might include the new ones.
           jq -cs '[.[] | select(.resolved | not) | .id]' review-threads.jsonl > open.json
           echo "prior=$(jq -c --slurpfile threads open.json '$threads[0] + [.[] | select(.body != "") | .id]' reviews.json)" >> "$GITHUB_OUTPUT"
@@ -407,7 +428,7 @@ jobs:
     name: Record
     needs: [gate, review]
     if: >-
-      !cancelled() && needs.gate.outputs.run == 'true' &&
+      !cancelled() && needs.review.result == 'success' && needs.gate.outputs.run == 'true' &&
       (needs.review.outputs.result != '' || github.event_name == 'pull_request_review')
     runs-on: ubuntu-latest
     # An approval must not displace the only pending result for this head.
@@ -424,6 +445,7 @@ jobs:
         env:
           HEAD: ${{ needs.gate.outputs.head }}
           OUT: ${{ needs.review.outputs.result }}
+          EQUIVALENTS: ${{ needs.review.outputs.equivalents }}
         with:
           script: |
             const { pulls, issues, checks } = github.rest
@@ -452,7 +474,6 @@ jobs:
               state = JSON.parse(prior.external_id.slice(prefix.length))
               // Rebuild the findings line on every human decision, keeping the estimate, rationale and focus.
               summary = prior.output.summary.split('\n').slice(1).join('\n')
-              if (result.check && prior.head_sha !== head) state.previous = prior.id
             } else {
               const { open_bugs, open_questions, minutes, reason, focus, needs_human, approved, fixed } = result
               state = { bugs: open_bugs, questions: open_questions, human: needs_human, approved }
@@ -460,7 +481,7 @@ jobs:
                 const query = `query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
                   repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
                     reviewThreads(first:100, after:$cursor) { pageInfo { hasNextPage endCursor }
-                      nodes { id isResolved comments(first:1) { nodes { databaseId author { login } } } }
+                      nodes { id isResolved comments(first:1) { nodes { fullDatabaseId author { login } } } }
                     }
                   } }
                 }`
@@ -470,7 +491,7 @@ jobs:
                   const { nodes, pageInfo } = repository.pullRequest.reviewThreads
                   for (const thread of nodes) {
                     const first = thread.comments.nodes[0]
-                    if (thread.isResolved || first?.author?.login !== 'github-actions' || !fixed.includes(first.databaseId)) continue
+                    if (thread.isResolved || first?.author?.login !== 'github-actions' || !fixed.includes(Number(first.fullDatabaseId))) continue
                     await github.graphql('mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id } } }', { id: thread.id })
                   }
                   cursor = pageInfo.hasNextPage && pageInfo.endCursor
@@ -488,21 +509,19 @@ jobs:
             const reviews = [...decisions.values()]
             const approvals = reviews.filter(r => r.state === 'APPROVED').map(r => r.commit_id)
             const requested = reviews.some(r => r.state === 'CHANGES_REQUESTED')
-            // Only clean pushes link to a previous check. Follow the links for approvals submitted later,
-            // stopping at the last model review even if the PR has a much longer history.
-            let approved = approvals.includes(head)
-            let previous = state.previous
-            while (!approved && approvals.length && previous) {
-              const { data } = await checks.get({ ...repo, check_run_id: previous })
-              approved = approvals.includes(data.head_sha)
-              previous = JSON.parse(data.external_id.slice(prefix.length)).previous
+            const equivalents = JSON.parse(process.env.EQUIVALENTS)
+            function revision(sha) {
+              while (equivalents[sha]) sha = equivalents[sha]
+              return sha
             }
+            const covers = sha => approvals.some(id => revision(id) === revision(sha))
+            const approved = covers(head)
             const findings = []
             if (requested) findings.push('Changes requested by a reviewer')
             if (state.bugs) findings.push(`${state.bugs} issue${state.bugs === 1 ? '' : 's'} to fix`)
             if (state.questions) findings.push(`${state.questions} open question${state.questions === 1 ? '' : 's'}`)
             summary = `**Findings:** ${findings.join(', ') || 'No outstanding issues'}  \n${summary}`
-            const lostApproval = state.approved && !approvals.includes(state.approved)
+            const lostApproval = state.approved && !covers(state.approved)
             const fixes = state.bugs > 0 || requested
             const human = state.questions > 0 || (!approved && (state.human || lostApproval))
             const label = fixes ? 'review: needs fixes' : human ? 'review: needs human' : 'review: clear'
