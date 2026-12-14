@@ -120,6 +120,7 @@ jobs:
           BASE: ${{ needs.gate.outputs.base }}
           HEAD: ${{ needs.gate.outputs.head }}
           FULL: ${{ needs.gate.outputs.full }}
+          BEFORE: ${{ github.event.before }}
         run: |
           # Compute equivalence from Git, including intermediate pushes that never got a check. A PR commit
           # is equivalent to its parent only when it has no patch and all other parents are from the base.
@@ -187,6 +188,11 @@ jobs:
           echo "prior=$(jq -c --slurpfile threads open.json '$threads[0] + [.[] | select(.body != "") | .id]' reviews.json)" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" -H "Accept: application/vnd.github.diff" > pr.diff ||
             { echo "The diff is too large to fetch. Changed files:"; gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'; } > pr.diff
+          # A rollback can restore a bug whose thread was resolved on a later revision. Even an exact
+          # check on this head is stale after a non-fast-forward push.
+          if [ -n "$BEFORE" ] && ! git -C "$GITHUB_WORKSPACE" merge-base --is-ancestor "$BEFORE" "$HEAD"; then
+            FULL=true
+          fi
           prev="" skip=false
           if [ "$FULL" != true ]; then
             for sha in $(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/commits" --paginate --jq '.[].sha' | tac); do
@@ -319,7 +325,7 @@ jobs:
             ${{ inputs.context }}
             ${{ steps.scope.outputs.focus }}
 
-            Report only concrete new bugs and important unanswered questions. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Describe what breaks and the fix, or what would settle a question.
+            Report only concrete new bugs and important unanswered questions. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed, except a fixed bug reintroduced at this head: report it as a new finding. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Describe what breaks and the fix, or what would settle a question.
             In `fixed`, list only numeric IDs of unresolved `github-actions` threads clearly fixed at this head. For earlier issues still requiring action, list their numeric unresolved thread IDs (or review IDs for findings outside the diff) in `open_bugs` or `open_questions`. Use an empty list if none. Never include new findings there.
 
             Separately, even if correct, does this whole change need another human's judgment? Consider consequences, impact, recovery and decisions the author should not make alone. Estimate review minutes, explain why in one sentence, and give the most useful specific thing to check in `focus` (empty for routine work).
@@ -407,7 +413,6 @@ jobs:
             rating.open_questions = rating.open_questions.filter(id => remaining.delete(id))
             rating.approved = process.env.APPROVED
             if (process.env.UNVERIFIED === 'true') rating.needs_human = true
-            const fallback = []
             for (const { path, line, severity, kind, body } of findings) {
               const ids = kind === 'bug' ? rating.open_bugs : rating.open_questions
               const text = `**${kind === 'question' ? 'Question: ' : ''}${severity}** · ${body}`
@@ -417,12 +422,10 @@ jobs:
               } catch (error) {
                 // GitHub rejects locations outside the diff. Keep the finding without losing the others.
                 if (error.status !== 422) throw error
-                ids.push(null) // A review body has no resolvable thread. Reassess it on the next code review.
-                fallback.push(`\`${path}:${line}\` · ${text}`)
+                // One review per fallback so each finding has its own ID on the next push.
+                const { data } = await github.rest.pulls.createReview({ ...pr, event: 'COMMENT', body: `\`${path}:${line}\` · ${text}` })
+                ids.push(data.id)
               }
-            }
-            if (fallback.length) {
-              await github.rest.pulls.createReview({ ...pr, event: 'COMMENT', body: fallback.join('\n\n') })
             }
             return rating
 
@@ -530,13 +533,15 @@ jobs:
             if (bugs) findings.push(`${bugs} issue${bugs === 1 ? '' : 's'} to fix`)
             if (questions) findings.push(`${questions} open question${questions === 1 ? '' : 's'}`)
             summary = `**Findings:** ${findings.join(', ') || 'No outstanding issues'}  \n${summary}`
-            const lostApproval = state.approved && !covers(state.approved)
+            // An approval arriving after the snapshot is useful only for the current revision or
+            // the baseline Astra actually compared. Never infer that later work stayed in scope.
+            const unmatched = state.approved ? !covers(state.approved) : approvals.length > 0
             const fixes = bugs > 0 || requested
-            const human = questions > 0 || (!approved && (state.human || lostApproval))
+            const human = questions > 0 || (!approved && (state.human || unmatched))
             const label = fixes ? 'review: needs fixes' : human ? 'review: needs human' : 'review: clear'
             let title = 'Routine change'
             if (fixes) title = requested ? 'Changes requested' : 'Fixes needed'
-            else if (human) title = questions ? 'Open questions' : state.approved ? 'Re-review required' : 'Human review required'
+            else if (human) title = questions ? 'Open questions' : state.approved || unmatched ? 'Re-review required' : 'Human review required'
             else if (approved) title = 'Human review complete'
             else if (state.approved) title = 'Previous approval still stands'
 

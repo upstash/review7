@@ -11,14 +11,18 @@ function fixture() {
   const context = { repo: { owner: 'demo', repo: 'app' }, issue: { number: 7 } }
   const labels = new Set(['other', 'effort: 4', 'risk: high', 'review: light'])
   const equivalents = {}
-  const reviews = [], checks = [], resolved = [], comments = []
+  const reviews = [], checks = [], resolved = [], comments = [], fallbacks = []
   const pr = { head: { sha: 'a' }, state: 'open' }
   const github = {
     rest: {
       pulls: {
         get: () => ({ data: pr }),
         listReviews: () => reviews,
-        createReviewComment: f => ({ data: { id: 4910314547 + comments.push(f) } }),
+        createReviewComment(f) {
+          if (f.line === 404) throw { status: 422 }
+          return { data: { id: 4910314547 + comments.push(f) } }
+        },
+        createReview: f => ({ data: { id: 1 + fallbacks.push(f) } }),
       },
       issues: {
         listLabelsOnIssue: () => [...labels].map(name => ({ name })),
@@ -54,7 +58,7 @@ function fixture() {
     await record(github, context, { env }, core)
     return checks.at(-1)
   }
-  return { labels, reviews, checks, resolved, comments, pr, run, equivalents }
+  return { labels, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks }
 }
 
 const approval = { user: { type: 'User', id: 2 }, state: 'APPROVED', commit_id: 'a' }
@@ -225,6 +229,23 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
       RUNNER_TEMP: cwd, GITHUB_OUTPUT: `${cwd}/out`, HEAD: git('rev-parse', 'HEAD'), BASE: updated }
     execFileSync('bash', ['-ec', workflow.jobs.review.steps.find(s => s.id === 'scope').run], { env, cwd })
     expect(readFileSync(env.GITHUB_OUTPUT, 'utf8')).toBe(`equivalents=${JSON.stringify({ [clean]: a })}\nskip=true\n`)
+
+    // Roll back to a revision with a pre-existing check. Never reuse its stale, now-resolved findings.
+    const stub = `gh() {
+      case "$*" in
+        *reviews?*) echo '[[]]' ;;
+        *check-runs*) echo 42 ;;
+        *commits*) echo "$HEAD" ;;
+        *) : ;;
+      esac
+    }`
+    const rollback = { ...env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_OUTPUT: `${cwd}/rollback`,
+      GITHUB_REPOSITORY: 'demo/app', PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
+    execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: rollback, cwd })
+    const output = readFileSync(rollback.GITHUB_OUTPUT, 'utf8')
+    expect(output).not.toContain('skip=true')
+    expect(output).not.toContain('focus=')
+    expect(output).not.toContain('carry=')
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
@@ -246,4 +267,25 @@ test('resolved findings are reconciled on same-head approval and reopened thread
   expect((await run()).output.title).toBe('Fixes needed')
   resolved.push('thread0')
   expect((await run()).conclusion).toBe('success')
+})
+
+
+test('a late approval on an unassessed older revision asks for re-review', async () => {
+  const { run, pr, reviews, labels } = fixture()
+  pr.head.sha = 'b'
+  expect((await run({})).conclusion).toBe('success')
+  reviews.push(approval)
+  expect((await run()).output.title).toBe('Re-review required')
+  expect([...labels]).toEqual(['other', 'review: needs human'])
+  expect((await run({}, 'b', 'a')).conclusion).toBe('success')
+})
+
+test('findings outside the diff have independent IDs on the next review', async () => {
+  const { run, fallbacks } = fixture()
+  const findings = ['bug', 'question'].map(kind => ({ kind, severity: 'medium', path: 'a.js', line: 404, body: kind }))
+  const check = await run({ findings })
+  expect(fallbacks).toHaveLength(2)
+  const state = JSON.parse(check.external_id.slice('review7:7:'.length))
+  const next = await run({ open_bugs: state.bugs, open_questions: state.questions })
+  expect(next.output.summary).toContain('1 issue to fix, 1 open question')
 })
