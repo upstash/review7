@@ -1,0 +1,318 @@
+// Exercise the actual github-script steps offline. Run with `bun test`.
+import { expect, test } from 'bun:test'
+
+const workflow = Bun.YAML.parse(await Bun.file('.github/workflows/review.yml').text())
+const AsyncFunction = (async () => {}).constructor
+const script = step => new AsyncFunction('github', 'context', 'process', 'core', step.with.script)
+const publish = script(workflow.jobs.review.steps.find(s => s.id === 'publish'))
+const record = script(workflow.jobs.finish.steps[0])
+
+function fixture() {
+  const context = { repo: { owner: 'demo', repo: 'app' }, issue: { number: 7 } }
+  const labels = new Set(['other', 'effort: 4', 'risk: high', 'review: light'])
+  const equivalents = {}
+  const reviews = [], checks = [], resolved = [], comments = [], fallbacks = []
+  const pr = { head: { sha: 'a' }, state: 'open' }
+  const github = {
+    rest: {
+      pulls: {
+        get: () => ({ data: pr }),
+        listReviews: () => reviews,
+        createReviewComment(f) {
+          if (f.line === 404) throw { status: 422 }
+          return { data: { id: 4910314547 + comments.push(f) } }
+        },
+        createReview: f => ({ data: { id: 1 + fallbacks.push(f) } }),
+      },
+      issues: {
+        listLabelsOnIssue: () => [...labels].map(name => ({ name })),
+        getLabel() {},
+        removeLabel: ({ name }) => labels.delete(name),
+        addLabels: req => req.labels.forEach(name => labels.add(name)),
+      },
+      checks: {
+        listForRef: ({ ref }) => ({ data: { check_runs: checks.filter(c => c.head_sha === ref) } }),
+        get: ({ check_run_id }) => ({ data: checks[check_run_id - 1] }),
+        create: c => checks.push({ ...c, app: { slug: 'github-actions' }, id: checks.length + 1 }),
+        update: c => Object.assign(checks[c.check_run_id - 1], c),
+      },
+    },
+    paginate: (fn, args) => fn(args),
+    graphql(query, { id }) {
+      if (id) return resolved.push(id)
+      const nodes = ['github-actions', 'alice'].map((login, i) => ({
+        id: `thread${i}`, isResolved: resolved.includes(`thread${i}`), comments: { nodes: [{ fullDatabaseId: String(4910314548 + i), author: { login } }] },
+      }))
+      return { repository: { pullRequest: { reviewThreads: { nodes, pageInfo: {} } } } }
+    },
+  }
+  const core = { summary: { addRaw: () => ({ write() {} }) } }
+  async function run(input, head = pr.head.sha, approved = '') {
+    const env = { ...workflow.env, HEAD: head, APPROVED: approved, PRIOR: '[4910314548,2,3]', EQUIVALENTS: JSON.stringify(equivalents) }
+    if (input?.check) env.OUT = JSON.stringify(input)
+    else if (input) {
+      env.OUT = JSON.stringify({ findings: [], open_bugs: [], open_questions: [], needs_human: false,
+        minutes: 8, reason: 'Reason.', focus: 'Recovery.', fixed: [], ...input })
+      env.OUT = JSON.stringify(await publish(github, context, { env }))
+    }
+    await record(github, context, { env }, core)
+    return checks.at(-1)
+  }
+  return { labels, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks }
+}
+
+const approval = { user: { type: 'User', id: 2 }, state: 'APPROVED', commit_id: 'a' }
+
+test('current human approval updates the same check, but bot approvals do not', async () => {
+  const { run, reviews, labels, checks } = fixture()
+  await run({ needs_human: true })
+  expect([...labels]).toEqual(['other', 'review: needs human'])
+  reviews.push({ ...approval, user: { type: 'Bot', id: 3 } })
+  expect((await run()).conclusion).toBe('neutral')
+  reviews.push(approval)
+  expect((await run()).output.title).toBe('Human review complete')
+  expect([...labels]).toEqual(['other', 'review: clear'])
+  expect(checks).toHaveLength(1)
+  reviews[1] = { ...approval, state: 'DISMISSED' }
+  expect((await run()).output.title).toBe('Human review required')
+})
+
+test('bugs override human judgment and approval, questions still need a human', async () => {
+  const { run, reviews, labels, comments } = fixture()
+  reviews.push(approval)
+  const check = await run({ findings: [{ kind: 'bug', severity: 'high', path: 'a.js', line: 9, body: 'Broken' }],
+    open_bugs: [2, 2, 999], needs_human: true })
+  expect(comments[0].line).toBe(9)
+  expect(check.output.summary).toContain('2 issues to fix')
+  expect(check.output.summary).toContain('8 min')
+  expect(check.output.summary).toContain('Recovery.')
+  expect((await run()).conclusion).toBe('neutral')
+  expect([...labels]).toEqual(['other', 'review: needs fixes'])
+  await run({ open_questions: [3] })
+  expect([...labels]).toEqual(['other', 'review: needs human'])
+  expect((await run({})).conclusion).toBe('success')
+})
+
+test('post-approval fixes keep approval, expanded scope needs a new review', async () => {
+  const { run, reviews, labels, resolved, pr } = fixture()
+  reviews.push(approval)
+  pr.head.sha = 'b'
+  expect((await run({ fixed: [4910314548, 4910314549] }, 'b', 'a')).output.title).toBe('Previous approval still stands')
+  expect(resolved).toEqual(['thread0'])
+  expect((await run({ needs_human: true }, 'b', 'a')).output.title).toBe('Re-review required')
+  reviews.push({ ...approval, state: 'CHANGES_REQUESTED' })
+  await run()
+  expect([...labels]).toEqual(['other', 'review: needs fixes'])
+  reviews.push({ ...approval, commit_id: 'b' })
+  await run()
+  expect([...labels]).toEqual(['other', 'review: clear'])
+})
+
+test('clean pushes carry complete summary; stale events and missing reviews do nothing', async () => {
+  const { run, checks, reviews, pr, equivalents } = fixture()
+  equivalents.b = 'a'
+  await run()
+  await run({}, 'obsolete')
+  expect(checks).toHaveLength(0)
+  checks.push({ external_id: 'review7:8:{}', app: { slug: 'github-actions' }, head_sha: 'a' })
+  const prior = await run({ needs_human: true })
+  reviews.push(approval)
+  pr.head.sha = 'b'
+  const carried = await run({ check: prior.id })
+  expect(carried.output.summary).toEqual(prior.output.summary)
+  expect(carried.conclusion).toBe('success')
+  expect(checks).toHaveLength(3)
+})
+
+test('approval on an intermediate clean merge covers the next clean merge', async () => {
+  const { run, pr, reviews, checks, equivalents } = fixture()
+  Object.assign(equivalents, { b: 'a', c: 'b' })
+  await run({ needs_human: true })
+  const a = checks.at(-1)
+  pr.head.sha = 'b'
+  const b = await run({ check: a.id })
+  reviews.push({ ...approval, commit_id: 'b' })
+  await run()
+  pr.head.sha = 'c'
+  const c = await run({ check: b.id })
+  expect(c.conclusion).toBe('success')
+})
+
+test('dismissing an approval does not resurrect a superseded change request', async () => {
+  const { run, reviews } = fixture()
+  reviews.push({ ...approval, state: 'CHANGES_REQUESTED' }, { ...approval, state: 'DISMISSED' })
+  expect((await run({ needs_human: true })).output.title).toBe('Human review required')
+})
+
+test('late approvals on equivalent revisions survive another reviewer dismissal', async () => {
+  const { run, pr, reviews, equivalents } = fixture()
+  Object.assign(equivalents, { b: 'a', c: 'b' })
+  const a = await run({ needs_human: true })
+  pr.head.sha = 'b'
+  const b = await run({ check: a.id })
+  expect(b.conclusion).toBe('neutral')
+  reviews.push(approval)
+  expect((await run()).conclusion).toBe('success')
+  reviews.push({ ...approval, user: { type: 'User', id: 3 }, commit_id: 'b' })
+  pr.head.sha = 'c'
+  const c = await run({ check: b.id })
+  reviews[1].state = 'DISMISSED'
+  expect((await run()).conclusion).toBe('success')
+  expect((await run({ check: c.id })).conclusion).toBe('success')
+  reviews[0] = { ...approval, state: 'DISMISSED' }
+  expect((await run()).conclusion).toBe('neutral')
+})
+
+test('the summary reflects human change requests and their resolution', async () => {
+  const { run, reviews } = fixture()
+  await run({})
+  reviews.push({ ...approval, state: 'CHANGES_REQUESTED' })
+  expect((await run()).output.summary).toContain('Changes requested')
+  reviews.push(approval)
+  const { output } = await run()
+  expect(output.summary).toContain('No outstanding issues')
+  expect(output.summary).not.toContain('Changes requested')
+})
+
+
+test('equivalence does not depend on a check existing for every intermediate push', async () => {
+  const { run, pr, reviews, equivalents } = fixture()
+  const a = await run({ needs_human: true })
+  Object.assign(equivalents, { b: 'a', c: 'b' })
+  reviews.push({ ...approval, commit_id: 'b' })
+  pr.head.sha = 'c'
+  expect((await run({ check: a.id })).conclusion).toBe('success')
+})
+
+test('an equivalent approval still covers a subsequent in-scope fix', async () => {
+  const { run, pr, reviews, equivalents } = fixture()
+  equivalents.b = 'a'
+  reviews.push(approval, { ...approval, state: 'DISMISSED', user: { type: 'User', id: 3 }, commit_id: 'b' })
+  pr.head.sha = 'c'
+  expect((await run({}, 'c', 'b')).conclusion).toBe('success')
+  expect((await run({ needs_human: true }, 'c', 'b')).conclusion).toBe('neutral')
+})
+
+test('Git recognizes clean base merges, not manual merge edits or new feature branches', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { execFileSync } = await import('node:child_process')
+  const cwd = mkdtempSync(`${tmpdir()}/review7-`)
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+    '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' }).trim()
+  const commit = name => {
+    writeFileSync(`${cwd}/${name}`, name)
+    git('add', name)
+    git('commit', '-qm', name)
+    return git('rev-parse', 'HEAD')
+  }
+  try {
+    git('init', '-q', '-b', 'base')
+    commit('initial')
+    git('switch', '-qc', 'pr')
+    const a = commit('change')
+    git('switch', '-q', 'base')
+    const base = commit('upstream')
+    git('switch', '-q', 'pr')
+    git('merge', '--no-edit', base)
+    const clean = git('rev-parse', 'HEAD')
+    git('switch', '-q', 'base')
+    const updated = commit('upstream2')
+    git('switch', '-q', 'pr')
+    git('merge', '--no-commit', updated)
+    commit('extra')
+    git('switch', '-qc', 'side')
+    commit('feature')
+    git('switch', '-q', 'pr')
+    git('merge', '--no-ff', '--no-edit', 'side')
+    const env = { PATH: process.env.PATH, GITHUB_EVENT_NAME: 'pull_request_review', GITHUB_WORKSPACE: cwd,
+      RUNNER_TEMP: cwd, GITHUB_OUTPUT: `${cwd}/out`, HEAD: git('rev-parse', 'HEAD'), BASE: updated }
+    execFileSync('bash', ['-ec', workflow.jobs.review.steps.find(s => s.id === 'scope').run], { env, cwd })
+    expect(readFileSync(env.GITHUB_OUTPUT, 'utf8')).toBe(`equivalents=${JSON.stringify({ [clean]: a })}\nskip=true\n`)
+
+    // Roll back to a revision with a pre-existing check. Never reuse its stale, now-resolved findings.
+    const stub = `gh() {
+      case "$*" in
+        *reviews?*) echo '[[]]' ;;
+        *check-runs*) echo 42 ;;
+        *commits*) echo "$HEAD" ;;
+        *) : ;;
+      esac
+    }`
+    const rollback = { ...env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_OUTPUT: `${cwd}/rollback`,
+      GITHUB_REPOSITORY: 'demo/app', PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
+    execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: rollback, cwd })
+    const output = readFileSync(rollback.GITHUB_OUTPUT, 'utf8')
+    expect(output).not.toContain('skip=true')
+    expect(output).not.toContain('focus=')
+    expect(output).not.toContain('carry=')
+
+    // The rollback's own run can be skipped if a clean base merge reaches the branch immediately.
+    const burst = `gh() {
+      case "$*" in
+        *reviews?*) echo '[[]]' ;;
+        *HEAD_REF_FORCE_PUSHED_EVENT*) echo rewrite2 ;;
+        *graphql*) echo '{"id":4910314548,"resolved":true}' ;;
+        *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[],"rewrite":"rewrite1"}' ;;
+        *check-runs*) echo 42 ;;
+        *commits*) echo "$BEFORE" ;;
+        *) : ;;
+      esac
+    }`
+    const followup = { ...rollback, HEAD: clean, BEFORE: a, GITHUB_OUTPUT: `${cwd}/burst` }
+    execFileSync('bash', ['-ec', `${burst}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: followup, cwd })
+    const next = readFileSync(followup.GITHUB_OUTPUT, 'utf8')
+    expect(next).not.toContain('carry=')
+    expect(next).not.toContain('focus=')
+    expect(next).not.toContain('skip=true')
+    // Manual resolution without a history rewrite preserves both reuse and incremental reviews.
+    const manual = burst.replace('rewrite2', 'rewrite1').replace('"bugs":[4910314548],"questions":[]', '"bugs":[],"questions":[4910314548]')
+    const control = { ...followup, GITHUB_OUTPUT: `${cwd}/control` }
+    execFileSync('bash', ['-ec', `${manual}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: control, cwd })
+    expect(readFileSync(control.GITHUB_OUTPUT, 'utf8')).toContain('carry={"check":42}')
+    const changed = { ...control, HEAD: env.HEAD, GITHUB_OUTPUT: `${cwd}/changed` }
+    execFileSync('bash', ['-ec', `${manual}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: changed, cwd })
+    expect(readFileSync(changed.GITHUB_OUTPUT, 'utf8')).toContain(`focus=This is a re-review after new commits. The last review covered commit ${a}`)
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
+
+
+test('resolved findings are reconciled on same-head approval and reopened threads count again', async () => {
+  const { run, reviews, resolved } = fixture()
+  const finding = { kind: 'question', severity: 'low', path: 'a.js', line: 9, body: 'Which behavior?' }
+  expect((await run({ findings: [finding] })).output.title).toBe('Open questions')
+  resolved.push('thread0')
+  reviews.push(approval)
+  const approved = await run()
+  expect(approved.output.summary).toContain('No outstanding issues')
+  expect(approved.conclusion).toBe('success')
+  resolved.pop()
+  expect((await run()).output.title).toBe('Open questions')
+  await run({ open_bugs: [4910314548] })
+  expect((await run()).output.title).toBe('Fixes needed')
+  resolved.push('thread0')
+  expect((await run()).conclusion).toBe('success')
+})
+
+
+test('a late approval on an unassessed older revision asks for re-review', async () => {
+  const { run, pr, reviews, labels } = fixture()
+  pr.head.sha = 'b'
+  expect((await run({})).conclusion).toBe('success')
+  reviews.push(approval)
+  expect((await run()).output.title).toBe('Re-review required')
+  expect([...labels]).toEqual(['other', 'review: needs human'])
+  expect((await run({}, 'b', 'a')).conclusion).toBe('success')
+})
+
+test('findings outside the diff have independent IDs on the next review', async () => {
+  const { run, fallbacks } = fixture()
+  const findings = ['bug', 'question'].map(kind => ({ kind, severity: 'medium', path: 'a.js', line: 404, body: kind }))
+  const check = await run({ findings })
+  expect(fallbacks).toHaveLength(2)
+  const state = JSON.parse(check.external_id.slice('review7:7:'.length))
+  const next = await run({ open_bugs: state.bugs, open_questions: state.questions })
+  expect(next.output.summary).toContain('1 issue to fix, 1 open question')
+})
