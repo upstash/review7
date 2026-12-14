@@ -262,6 +262,7 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/review7-codex"
           {
+            echo 'agents.enabled = false'
             echo 'allow_login_shell = false'
             printf 'shell_environment_policy.set.PATH = %s\n' "$(jq -Rn --arg path "$PATH" '$path')"
           } > "$RUNNER_TEMP/review7-codex/config.toml"
