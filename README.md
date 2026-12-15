@@ -94,10 +94,10 @@ Only enable this for private repos where everyone who can change Actions workflo
 
 ## Test locally
 
-`bun test` checks the workflow logic. To also run the pinned Freehand runtime and its Bubblewrap shell (Linux, unprivileged user namespaces), point the tests at a venv. The model transport is replaced with synthetic responses, so no session or network is needed.
+`bun test` checks the workflow logic. To also run the pinned Freehand runtime and its Bubblewrap shell (Linux, unprivileged user namespaces), point the tests at a venv with the packages pinned in the workflow's "Install Freehand" step. The model transport is replaced with synthetic responses, so no session or network is needed.
 
 ```sh
 python3 -m venv /tmp/review7-test
-/tmp/review7-test/bin/python -m pip install --only-binary=:all: freehand-ai==0.1.5 jsonschema==4.25.1
+/tmp/review7-test/bin/python -m pip install --only-binary=:all: --no-deps <the pinned list from review.yml>
 REVIEW7_FREEHAND_PYTHON=/tmp/review7-test/bin/python bun test
 ```

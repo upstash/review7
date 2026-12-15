@@ -36,6 +36,9 @@ test('every review runs Freehand on a GitHub-hosted runner with the Codex sessio
   expect(steps.indexOf(install)).toBeLessThan(steps.indexOf(review))
   expect(review.env.SESSION).toBe('${{ secrets.REVIEW7_CODEX_SESSION }}')
   expect(review.run).toContain("'auth': 'none'")
+  const cleanup = steps.findIndex(s => s.name === 'Remove the reviewed checkout')
+  expect(cleanup).toBe(steps.length - 1)
+  expect(steps[cleanup].if).toBe('always()')
 })
 
 // Exercise the real sandbox and Freehand loop, replacing only the model transport. No login or API request.
@@ -52,7 +55,12 @@ def respond(agent, url, headers, body, stream):
     assert url == 'https://chatgpt.com/backend-api/codex/responses'
     assert body['model'] == 'gpt-6.3-astra' and body['reasoning']['effort'] == 'high'
     assert body['text']['format']['strict'] and body['text']['format']['schema'] == schema
-    checkpoint = agent.provider.body(SummaryRequest(agent), True)
+    assert 'max_output_tokens' not in body
+    # Compaction requests go out with the run's own credential kind; the ChatGPT route rejects max_output_tokens.
+    summary = SummaryRequest(agent)
+    summary.cfg = {**agent.cfg, 'max_output_tokens': 16384}  # as Freehand's compaction sets it
+    checkpoint = agent.provider.body(summary, agent.credentials()[1] == 'chatgpt')
+    assert 'max_output_tokens' not in checkpoint
     assert 'text' not in checkpoint and not checkpoint['tools']
     tool, = body['tools']
     assert tool['name'] == 'bash'
@@ -61,7 +69,7 @@ def respond(agent, url, headers, body, stream):
     outputs = [x['output'] for x in body['input'] if x.get('type') == 'function_call_output']
     timeout = bool(os.environ.get('TIMEOUT'))
     if not outputs:
-        command = 'set -e; test -z "$OPENAI_API_KEY$SESSION"; if git config core.fsmonitor x 2>/dev/null; then exit 9; fi; test ! -e "' + str(Path.cwd()) + '/config.json"; cat "' + temp + '/pr/pr.diff"; fixture-tool; node test.js'
+        command = 'set -e; test -z "$OPENAI_API_KEY$SESSION"; git config core.fsmonitor x 2>&1 | grep -q \"Read-only file system\"; test ! -e "' + str(Path.cwd()) + '/config.json"; cat "' + temp + '/pr/pr.diff"; fixture-tool; node test.js'
         if timeout:
             command = 'echo failed-before-hang; sleep 5'
         item = {'type':'function_call','call_id':'fixture','name':'bash',

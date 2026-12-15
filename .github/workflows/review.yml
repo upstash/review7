@@ -457,7 +457,9 @@ jobs:
                   return resumed
 
               def credentials(self, force_refresh=False):
-                  return token, 'none'
+                  # A ChatGPT plan credential: Freehand then omits fields that route rejects, such as
+                  # max_output_tokens on compaction requests. There is no refresh token to use.
+                  return token, 'chatgpt'
 
               def tool_bash(self, args, k):
                   timeout = min(300, max(1, int(args.get('timeout_s') or 120)))
@@ -498,7 +500,7 @@ jobs:
           PY
           then
             echo '::error::Freehand review failed. Check the Review7 device session, model access, usage limits and sandbox.'
-            # Status lines only: turn counts and the last error, no model or tool output.
+            # Status and error lines only, cut short.
             grep -E '^[0-9:]+ (finished|model call failed)|^[A-Za-z_.]+(Error|Exception)\b|^REVIEW7_' "$state/review.log" | tail -n 5 | cut -c1-200 || true
             exit 1
           fi
@@ -542,6 +544,15 @@ jobs:
               }
             }
             return rating
+
+      # actions/checkout's post step runs git in the workspace outside the sandbox, but only while .git/config exists.
+      # Remove it so nothing the reviewer wrote (say, a submodule .git with core.fsmonitor) runs. The rest is tidying.
+      - name: Remove the reviewed checkout
+        if: always()
+        run: |
+          rm -rf "$GITHUB_WORKSPACE/.git"
+          chmod -R u+w "$GITHUB_WORKSPACE" 2>/dev/null || true
+          find "$GITHUB_WORKSPACE" -mindepth 1 -delete 2>/dev/null || true
 
   # This job never runs PR code. Human review events only reconcile the existing check, without another model call.
   finish:
