@@ -389,7 +389,9 @@ jobs:
             exit 1
           fi
           result=$(sed '/^```/d' "$FREEHAND_HOME/result" | jq -ce 'select([(.findings, .open_bugs, .open_questions, .fixed | type == "array"),
-            (.minutes | type == "number"), (.needs_human | type == "boolean"), (.reason, .focus | type == "string")] | all)')
+            (.minutes | type == "number"), (.needs_human | type == "boolean"), (.reason, .focus | type == "string"),
+            (.open_bugs + .open_questions + .fixed | all(type == "number")),
+            (.findings | all(type == "object" and (.path | type == "string") and (.line | type == "number") and (.body | type == "string")))] | all)')
           echo "final-message=$result" >> "$GITHUB_OUTPUT"
 
       # Publish before releasing the per-PR lock so a queued review sees these threads.
