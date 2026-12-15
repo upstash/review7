@@ -1,6 +1,6 @@
 # review7
 
-AI pull request review for Upstash repos, using one GPT-6.3 Astra review through [Freehand](https://github.com/microsoft/FreeHand) at high reasoning effort. It runs on GitHub-hosted runners and uses a ChatGPT plan's Codex allowance, not an API key.
+AI pull request review for Upstash repos, using one GPT-6.3 Astra review through [Freehand](https://github.com/microsoft/FreeHand) at high reasoning effort, on GitHub-hosted runners.
 
 On each PR it:
 
@@ -63,7 +63,7 @@ Inputs:
 |---|---|---|
 | `context` | | Text added to the reviewer's prompt: what the related repos are, which commands check the code. |
 | `read-repos` | | Repos the reviewer gets read-only copies of, space-separated (`name` in the same org, or `owner/name`). |
-| `install` | from the lockfile | Install command, run after Node and the root lockfile's package manager (if any) are set up. By default bun, pnpm or npm does a frozen install without install scripts; `none` skips it. For other tools (Deno, a lockfile in a subfolder), install them under `$RUNNER_TEMP/tools` and add their bin folder to `$GITHUB_PATH`: the reviewer's shell sees only that folder, `/usr`, `/opt` and the setup actions' tool folders. |
+| `install` | from the lockfile | Install command, run after Node and the root lockfile's package manager (if any) are set up. By default bun, pnpm or npm does a frozen install without install scripts; `none` skips it. For other tools (Deno, a lockfile in a subfolder), install them here and add their bin folder to `$GITHUB_PATH`. |
 | `node-version` | `22` | Node version for the install and the reviewer's checks. |
 
 Secrets:
@@ -87,17 +87,7 @@ Only enable this for private repos where everyone who can change Actions workflo
 
 ## How it stays safe
 
-- Freehand runs each shell command in Bubblewrap without network access, a GitHub token or the session. The checkout is writable for checks; PR metadata and related repos are read-only. Freehand's own state and the session stay outside the sandbox, and only the Codex model route gets the token. The final answer must match the review schema before anything is published.
-- Custom installs run outside the sandbox before Freehand starts. Only use trusted commands and prefer installs without install scripts.
+- Freehand gets the session's access token only. Commands it runs don't inherit token variables and have no GitHub token.
+- Custom installs run before Freehand starts. Only use trusted commands and prefer installs without install scripts.
 - The workflow posts findings before the next review of the same PR starts. The review job can comment but cannot push.
 - A separate job runs no PR code. It reads the result as data, publishes the check, resolves the bot's own threads and labels the PR.
-
-## Test locally
-
-`bun test` checks the workflow logic. To also run the pinned Freehand runtime and its Bubblewrap shell (Linux, unprivileged user namespaces), point the tests at a venv with the packages pinned in the workflow's "Install Freehand" step. The model transport is replaced with synthetic responses, so no session or network is needed.
-
-```sh
-python3 -m venv /tmp/review7-test
-/tmp/review7-test/bin/python -m pip install --only-binary=:all: --no-deps <the pinned list from review.yml>
-REVIEW7_FREEHAND_PYTHON=/tmp/review7-test/bin/python bun test
-```
