@@ -15,6 +15,7 @@ function run(script, env) {
   try {
     const workspace = join(dir, 'workspace'), output = join(dir, 'output')
     for (const d of [workspace, join(dir, 'pr'), join(dir, 'repos')]) mkdirSync(d)
+    spawnSync('git', ['init', '-q', workspace])
     writeFileSync(join(dir, 'pr/pr.diff'), '+return 1')
     writeFileSync(join(workspace, 'test.js'), 'console.log("x".repeat(1_100_000)); console.log("fixture passed")')
     const tools = join(dir, 'tools/bin')
@@ -60,7 +61,7 @@ def respond(agent, url, headers, body, stream):
     outputs = [x['output'] for x in body['input'] if x.get('type') == 'function_call_output']
     timeout = bool(os.environ.get('TIMEOUT'))
     if not outputs:
-        command = 'set -e; test -z "$OPENAI_API_KEY$SESSION"; test ! -e "' + str(Path.cwd()) + '/config.json"; cat "' + temp + '/pr/pr.diff"; fixture-tool; node test.js'
+        command = 'set -e; test -z "$OPENAI_API_KEY$SESSION"; if git config core.fsmonitor x 2>/dev/null; then exit 9; fi; test ! -e "' + str(Path.cwd()) + '/config.json"; cat "' + temp + '/pr/pr.diff"; fixture-tool; node test.js'
         if timeout:
             command = 'echo failed-before-hang; sleep 5'
         item = {'type':'function_call','call_id':'fixture','name':'bash',
@@ -79,6 +80,9 @@ def respond(agent, url, headers, body, stream):
         if os.environ.get('INVALID'):
             del result['minutes']
         item = {'type':'message','role':'assistant','content':[{'type':'output_text','text':json.dumps(result)}]}
+        if os.environ.get('PREAMBLE'):
+            preamble = {'type':'message','role':'assistant','content':[{'type':'output_text','text':'Checks pass.'}]}
+            return {'status':'completed','output':[preamble, item],'usage':{'input_tokens':42,'output_tokens':26}}
     return {'status':'completed','output':[item],'usage':{'input_tokens':42,'output_tokens':26}}
 
 providers._post = respond
@@ -88,6 +92,7 @@ for (const [mode, title] of Object.entries({
   valid: 'runs an offline check and returns the rating',
   invalid: 'rejects incomplete output',
   timeout: 'preserves partial output on timeout',
+  preamble: 'takes the last message as the answer',
 })) {
   test.skipIf(!python)(`Freehand runner ${title}`, () => {
     const invalid = mode === 'invalid'
@@ -95,7 +100,7 @@ for (const [mode, title] of Object.entries({
       .replace('post = providers._post', () => offline + '\npost = providers._post')
     expect(script).toContain('providers._post = respond')
     const p = run(script, { PYTHON: python, OPENAI_API_KEY: 'synthetic-only', INVALID: invalid ? '1' : '',
-      TIMEOUT: mode === 'timeout' ? '1' : '', PROMPT: 'Review the fixture', SCHEMA: review.env.SCHEMA, SESSION: session({}) })
+      TIMEOUT: mode === 'timeout' ? '1' : '', PREAMBLE: mode === 'preamble' ? '1' : '', PROMPT: 'Review the fixture', SCHEMA: review.env.SCHEMA, SESSION: session({}) })
     expect(p.log).not.toContain('synthetic-only')
     expect(p.log).not.toContain('synthetic-plan')
     expect(p.status).toBe(invalid ? 1 : 0)
