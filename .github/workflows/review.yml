@@ -334,7 +334,7 @@ jobs:
             ${{ inputs.context }}
             ${{ steps.scope.outputs.focus }}
 
-            Report only concrete new bugs and important unanswered questions. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed, except a fixed bug reintroduced at this head: report it as a new finding. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Describe what breaks and the fix, or what would settle a question.
+            Report only concrete new bugs and important unanswered questions. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed, except a fixed bug reintroduced at this head: report it as a new finding. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Write `title` as one short sentence naming the problem. In `body`, explain what breaks and how to reproduce it in short Markdown paragraphs (two or three sentences each), with `code` for identifiers and a list for multiple steps or cases. Put the fix, or what would settle a question, in `fix`.
             In `fixed`, list only numeric IDs of unresolved `github-actions` threads clearly fixed at this head. For earlier issues still requiring action, list their numeric unresolved thread IDs (or review IDs for findings outside the diff) in `open_bugs` or `open_questions`. Use an empty list if none. Never include new findings there.
 
             Separately, even if correct, does this whole change need another human's judgment? Consider consequences, impact, recovery and decisions the author should not make alone. Estimate review minutes, explain why in one sentence, and give the most useful specific thing to check in `focus` (empty for routine work).
@@ -346,13 +346,15 @@ jobs:
               "properties": {
                 "findings": {"type": "array", "items": {
                   "type": "object", "additionalProperties": false,
-                  "required": ["kind", "path", "line", "severity", "body"],
+                  "required": ["kind", "path", "line", "severity", "title", "body", "fix"],
                   "properties": {
                     "kind": {"type": "string", "enum": ["bug", "question"]},
                     "path": {"type": "string"},
                     "line": {"type": "integer", "minimum": 1},
                     "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
-                    "body": {"type": "string"}
+                    "title": {"type": "string"},
+                    "body": {"type": "string"},
+                    "fix": {"type": "string"}
                   }
                 }},
                 "open_bugs": {"type": "array", "items": {"type": "integer"}},
@@ -391,7 +393,7 @@ jobs:
           result=$(sed '/^```/d' "$FREEHAND_HOME/result" | jq -ce 'select([(.findings, .open_bugs, .open_questions, .fixed | type == "array"),
             (.minutes | type == "number"), (.needs_human | type == "boolean"), (.reason, .focus | type == "string"),
             (.open_bugs + .open_questions + .fixed | all(type == "number")),
-            (.findings | all(type == "object" and (.path | type == "string") and (.line | type == "number") and (.body | type == "string")))] | all)')
+            (.findings | all(type == "object" and (.path | type == "string") and (.line | type == "number") and (.body | type == "string") and ([.title, .fix] | all(. == null or type == "string"))))] | all)')
           echo "final-message=$result" >> "$GITHUB_OUTPUT"
 
       # Publish before releasing the per-PR lock so a queued review sees these threads.
@@ -417,9 +419,17 @@ jobs:
             rating.approved = process.env.APPROVED
             rating.rewrite = process.env.REWRITE
             if (process.env.UNVERIFIED === 'true') rating.needs_human = true
-            const items = findings.map(({ path, line, severity, kind, body }) => ({ path, line,
-              ids: kind === 'bug' ? rating.open_bugs : rating.open_questions,
-              body: `**${kind === 'question' ? 'Question: ' : ''}${severity}** · ${body}` }))
+            const badges = { critical: '🔴 Critical', high: '🟠 High', medium: '🟡 Medium', low: '🔵 Low' }
+            const items = findings.map(({ path, line, severity, kind, title, body, fix }) => {
+              title = title?.trim().replace(/\s+/g, ' ')
+              fix = fix?.trim()
+              // A multi-line fix may open with a list or code block, which needs its own paragraph.
+              const label = `**${kind === 'question' ? 'To settle' : 'Fix'}:**`
+              return { path, line, ids: kind === 'bug' ? rating.open_bugs : rating.open_questions,
+                body: [`_${kind === 'question' ? '❓ Question' : '🐛 Bug'}_ | _${Object.hasOwn(badges, severity) ? badges[severity] : severity}_`,
+                  title && `**${title}**`, body.trim(), fix && (fix.includes('\n') ? `${label}\n\n${fix}` : `${label} ${fix}`)]
+                  .filter(Boolean).join('\n\n') }
+            })
             // Post every finding in one review, so they show up together like a person's review.
             let review
             if (items.length) {
@@ -448,7 +458,7 @@ jobs:
                 // GitHub rejects locations outside the diff. Keep the finding without losing the others.
                 if (error.status !== 422) throw error
                 // One review per fallback so each finding has its own ID on the next push.
-                const { data } = await github.rest.pulls.createReview({ ...pr, event: 'COMMENT', body: `\`${path}:${line}\` · ${body}` })
+                const { data } = await github.rest.pulls.createReview({ ...pr, event: 'COMMENT', body: `\`${path}:${line}\`\n\n${body}` })
                 ids.push(data.id)
               }
             }
