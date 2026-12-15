@@ -36,6 +36,8 @@ on:
 # The labels review7 sets, including the older "review: ..." ones, so they can be cleared without touching others.
 env:
   REVIEW7_LABELS: '^effort: [1-5]$|^risk: (minimal|low|moderate|high|critical)$|^review: (light|normal|deep|clear|needs human|needs fixes)$'
+  # Starts the summary review7 puts in each review body.
+  SUMMARY: '<!-- review7:summary -->'
 
 jobs:
   # Decides whether and how to review. A PR gets a full review when it opens, leaves draft or is reopened, and when
@@ -174,7 +176,7 @@ jobs:
           '
             printf '\n## Comments\n'
             gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate --jq ".[] | \"\n### \(.user.login)\n\(.body)\""
-            jq -r '.[] | select(.body != "" or .state != "COMMENTED") | "\n### \(.user.login) (review ID \(.id), \(.state) at \(.commit_id))\n\(.body)"' reviews.json
+            jq -r '.[] | select((.body != "" or .state != "COMMENTED") and (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login) (review ID \(.id), \(.state) at \(.commit_id))\n\(.body)"' reviews.json
             [ -z "$approved" ] || printf '\nLast active human approval: %s. Read since-approval.diff for subsequent changes.\n' "$approved"
           } > pr.md
           # The dollar signs below belong to GraphQL.
@@ -185,7 +187,7 @@ jobs:
             --jq '.data.repository.pullRequest.reviewThreads.nodes[] | {id: (.comments.nodes[0].fullDatabaseId | tonumber), resolved: .isResolved, path, line, comments: [.comments.nodes[] | {user: .author.login, body}]}' > review-threads.jsonl
           # Count previous findings by ID, never by model-estimated totals that might include the new ones.
           jq -cs '[.[] | select(.resolved | not) | .id]' review-threads.jsonl > open.json
-          echo "prior=$(jq -c --slurpfile threads open.json '$threads[0] + [.[] | select(.body != "") | .id]' reviews.json)" >> "$GITHUB_OUTPUT"
+          echo "prior=$(jq -c --slurpfile threads open.json '$threads[0] + [.[] | select(.body != "" and (.body // "" | startswith(env.SUMMARY) | not)) | .id]' reviews.json)" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" -H "Accept: application/vnd.github.diff" > pr.diff ||
             { echo "The diff is too large to fetch. Changed files:"; gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'; } > pr.diff
           # Bind each result to the latest history rewrite, not to mutable thread resolutions. A push
@@ -427,11 +429,18 @@ jobs:
                   title && `**${title}**`, body.trim(), fix && (fix.includes('\n') ? `**Fix:**\n\n${fix}` : `**Fix:** ${fix}`)]
                   .filter(Boolean).join('\n\n') }
             })
+            // The review body summarizes the outcome, so it shows on the PR and not only in the Review7 check.
+            // The marker keeps later reviews from reading it as a finding.
+            const issues = items.length + rating.open_bugs.length, questions = rating.open_questions.length
+            const outcome = [issues && `${issues} issue${issues === 1 ? '' : 's'} to fix`,
+              questions && `${questions} open question${questions === 1 ? '' : 's'}`].filter(Boolean).join(', ') || 'No issues found'
+            const summary = `${process.env.SUMMARY}\n**Review7:** ${outcome}${rating.needs_human ? ', needs a human look' : ''}  \n` +
+              `**Estimated review:** ${rating.minutes} min\n\n${rating.reason}`
             // Post every finding in one review, so they show up together like a person's review.
             let review
             if (items.length) {
               try {
-                ({ data: review } = await github.rest.pulls.createReview({ ...pr, event: 'COMMENT',
+                ({ data: review } = await github.rest.pulls.createReview({ ...pr, event: 'COMMENT', body: summary,
                   comments: items.map(({ path, line, body }) => ({ path, line, side: 'RIGHT', body })) }))
               } catch (error) {
                 // GitHub rejects the whole review if any line is outside the diff. Then post them one by one.
@@ -459,6 +468,7 @@ jobs:
                 ids.push(data.id)
               }
             }
+            if (!review) await github.rest.pulls.createReview({ ...pr, event: 'COMMENT', body: summary })
             return rating
 
   # This job never runs PR code. Human review events only reconcile the existing check, without another model call.

@@ -11,7 +11,7 @@ function fixture() {
   const context = { repo: { owner: 'demo', repo: 'app' }, issue: { number: 7 } }
   const labels = new Set(['other', 'effort: 4', 'risk: high', 'review: light'])
   const equivalents = {}
-  const reviews = [], checks = [], resolved = [], comments = [], fallbacks = [], bulk = []
+  const reviews = [], checks = [], resolved = [], comments = [], fallbacks = [], bulk = [], summaries = []
   const pr = { head: { sha: 'a' }, state: 'open' }
   const github = {
     rest: {
@@ -23,6 +23,7 @@ function fixture() {
           return { data: { id: 4910314547 + comments.push(f) } }
         },
         createReview(f) {
+          if (!f.comments && f.body.startsWith(workflow.env.SUMMARY)) return { data: { id: 900 + summaries.push(f) } }
           if (!f.comments) return { data: { id: 1 + fallbacks.push(f) } }
           if (f.comments.some(c => c.line === 404)) throw { status: 422 }
           const posted = f.comments.map(c => ({ ...c, id: 4910314547 + comments.push(c) }))
@@ -65,7 +66,7 @@ function fixture() {
     await record(github, context, { env }, core)
     return checks.at(-1)
   }
-  return { labels, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk }
+  return { labels, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk, summaries }
 }
 
 const approval = { user: { type: 'User', id: 2 }, state: 'APPROVED', commit_id: 'a' }
@@ -360,4 +361,20 @@ test('a multi-line fix starts its own paragraph and a blank title is dropped', a
   const { run, bulk } = fixture()
   await run({ findings: [{ severity: 'high', path: 'a.js', line: 3, title: '  ', body: 'Breaks.', fix: '- a\n- b' }] })
   expect(bulk[0][0].body).toBe('_🟠 High_\n\nBreaks.\n\n**Fix:**\n\n- a\n- b')
+})
+
+test('the review body carries the summary, and a review without findings still posts it', async () => {
+  const { run, bulk, summaries } = fixture()
+  await run({ findings: [{ severity: 'low', path: 'a.js', line: 3, title: 'T', body: 'B', fix: '' }], needs_human: true })
+  expect(bulk).toHaveLength(1)
+  expect(summaries).toHaveLength(0)
+  await run({})
+  expect(summaries.map(s => s.body)).toEqual([`${workflow.env.SUMMARY}\n**Review7:** No issues found  \n**Estimated review:** 8 min\n\nReason.`])
+})
+
+test('findings posted one by one get the summary in its own review', async () => {
+  const { run, fallbacks, summaries } = fixture()
+  await run({ findings: [404, 3].map(line => ({ severity: 'low', path: 'a.js', line, body: String(line) })), open_bugs: [4910314548] })
+  expect(fallbacks).toHaveLength(1)
+  expect(summaries[0].body).toContain('**Review7:** 3 issues to fix  \n')
 })
