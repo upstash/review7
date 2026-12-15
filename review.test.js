@@ -59,7 +59,7 @@ function fixture() {
     if (input?.check) env.OUT = JSON.stringify(input)
     else if (input) {
       env.OUT = JSON.stringify({ findings: [], open_bugs: [], open_questions: [], needs_human: false,
-        minutes: 8, reason: 'Reason.', focus: 'Recovery.', fixed: [], ...input })
+        minutes: 8, reason: 'Reason.', fixed: [], ...input })
       env.OUT = JSON.stringify(await publish(github, context, { env }))
     }
     await record(github, context, { env }, core)
@@ -84,15 +84,15 @@ test('current human approval updates the same check, but bot approvals do not', 
   expect((await run()).output.title).toBe('Human review required')
 })
 
-test('bugs override human judgment and approval, questions still need a human', async () => {
+test('bugs override human judgment and approval, earlier questions still need a human', async () => {
   const { run, reviews, labels, comments } = fixture()
   reviews.push(approval)
-  const check = await run({ findings: [{ kind: 'bug', severity: 'high', path: 'a.js', line: 9, body: 'Broken' }],
+  const check = await run({ findings: [{ severity: 'high', path: 'a.js', line: 9, body: 'Broken' }],
     open_bugs: [2, 2, 999], needs_human: true })
   expect(comments[0].line).toBe(9)
   expect(check.output.summary).toContain('2 issues to fix')
   expect(check.output.summary).toContain('8 min')
-  expect(check.output.summary).toContain('Recovery.')
+  expect(check.output.summary).not.toContain('Focus')
   expect((await run()).conclusion).toBe('neutral')
   expect([...labels]).toEqual(['other', 'review: needs fixes'])
   await run({ open_questions: [3] })
@@ -288,8 +288,8 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
 
 test('resolved findings are reconciled on same-head approval and reopened threads count again', async () => {
   const { run, reviews, resolved } = fixture()
-  const finding = { kind: 'question', severity: 'low', path: 'a.js', line: 9, body: 'Which behavior?' }
-  expect((await run({ findings: [finding] })).output.title).toBe('Open questions')
+  // Question threads from before findings were bugs only still count until resolved.
+  expect((await run({ open_questions: [4910314548] })).output.title).toBe('Open questions')
   resolved.push('thread0')
   reviews.push(approval)
   const approved = await run()
@@ -316,48 +316,48 @@ test('a late approval on an unassessed older revision asks for re-review', async
 
 test('findings outside the diff have independent IDs on the next review', async () => {
   const { run, fallbacks } = fixture()
-  const findings = ['bug', 'question'].map(kind => ({ kind, severity: 'medium', path: 'a.js', line: 404, body: kind }))
+  const findings = ['a', 'b'].map(body => ({ severity: 'medium', path: 'a.js', line: 404, body }))
   const check = await run({ findings })
   expect(fallbacks).toHaveLength(2)
   const state = JSON.parse(check.external_id.slice('review7:7:'.length))
   const next = await run({ open_bugs: state.bugs, open_questions: state.questions })
-  expect(next.output.summary).toContain('1 issue to fix, 1 open question')
+  expect(next.output.summary).toContain('2 issues to fix')
 })
 
 test('findings go out as one review, with each comment tracked by its own ID', async () => {
   const { run, bulk, fallbacks, checks } = fixture()
-  const findings = [['bug', 'a.js', 3], ['question', 'b.js', 5], ['bug', 'a.js', 9]].map(([kind, path, line]) =>
-    ({ kind, severity: 'medium', path, line, body: `${kind} at ${line}` }))
+  const findings = [['a.js', 3], ['b.js', 5], ['a.js', 9]].map(([path, line]) =>
+    ({ severity: 'medium', path, line, body: `at ${line}` }))
   await run({ findings })
   expect(bulk).toHaveLength(1)
   expect(fallbacks).toHaveLength(0)
   const state = JSON.parse(checks.at(-1).external_id.replace('review7:7:', ''))
   const id = line => bulk[0].find(c => c.line === line).id
-  expect(state.bugs).toEqual([id(3), id(9)])
-  expect(state.questions).toEqual([id(5)])
+  expect(state.bugs).toEqual([id(3), id(5), id(9)])
+  expect(state.questions).toEqual([])
 })
 
 test('one finding outside the diff posts the rest inline, one by one', async () => {
   const { run, bulk, comments, fallbacks } = fixture()
-  const findings = [3, 404].map(line => ({ kind: 'bug', severity: 'low', path: 'a.js', line, body: String(line) }))
+  const findings = [3, 404].map(line => ({ severity: 'low', path: 'a.js', line, body: String(line) }))
   await run({ findings })
   expect(bulk).toHaveLength(0)
   expect(comments.map(c => c.line)).toEqual([3])
   expect(fallbacks).toHaveLength(1)
 })
 
-test('comments open with the kind and a colored severity, then title, details and fix', async () => {
+test('comments open with a colored severity, then title, details and fix', async () => {
   const { run, bulk } = fixture()
   await run({ findings: [
-    { kind: 'bug', severity: 'medium', path: 'a.js', line: 3, title: 'Rows vanish', body: 'Filter a frozen view.\n', fix: 'Keep them.' },
-    { kind: 'question', severity: 'low', path: 'a.js', line: 9, title: 'Which order?', body: 'Two orders work.', fix: '' }] })
+    { severity: 'medium', path: 'a.js', line: 3, title: 'Rows vanish', body: 'Filter a frozen view.\n', fix: 'Keep them.' },
+    { severity: 'low', path: 'a.js', line: 9, title: 'Off by one', body: 'Skips the last row.', fix: '' }] })
   expect(bulk[0].map(c => c.body)).toEqual([
-    '_🐛 Bug_ | _🟡 Medium_\n\n**Rows vanish**\n\nFilter a frozen view.\n\n**Fix:** Keep them.',
-    '_❓ Question_ | _🔵 Low_\n\n**Which order?**\n\nTwo orders work.'])
+    '_🟡 Medium_\n\n**Rows vanish**\n\nFilter a frozen view.\n\n**Fix:** Keep them.',
+    '_🔵 Low_\n\n**Off by one**\n\nSkips the last row.'])
 })
 
 test('a multi-line fix starts its own paragraph and a blank title is dropped', async () => {
   const { run, bulk } = fixture()
-  await run({ findings: [{ kind: 'bug', severity: 'high', path: 'a.js', line: 3, title: '  ', body: 'Breaks.', fix: '- a\n- b' }] })
-  expect(bulk[0][0].body).toBe('_🐛 Bug_ | _🟠 High_\n\nBreaks.\n\n**Fix:**\n\n- a\n- b')
+  await run({ findings: [{ severity: 'high', path: 'a.js', line: 3, title: '  ', body: 'Breaks.', fix: '- a\n- b' }] })
+  expect(bulk[0][0].body).toBe('_🟠 High_\n\nBreaks.\n\n**Fix:**\n\n- a\n- b')
 })
