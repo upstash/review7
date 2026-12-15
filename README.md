@@ -1,6 +1,6 @@
 # review7
 
-AI pull request review for Upstash repos, using one GPT-6.3 Astra review through Codex at high reasoning effort.
+AI pull request review for Upstash repos, using one GPT-6.3 Astra review through [Freehand](https://github.com/microsoft/FreeHand) at high reasoning effort, on GitHub-hosted runners.
 
 On each PR it:
 
@@ -87,7 +87,7 @@ Only enable this for private repos where everyone who can change Actions workflo
 
 ## How it stays safe
 
-- Codex runs in a workspace sandbox without network access or a GitHub token. The shell cannot read the Codex home directory or gain privileges through sudo.
-- Custom installs run outside the sandbox before Codex starts. Only use trusted commands and prefer installs without install scripts.
+- Freehand gets the session's access token only. Commands it runs don't inherit token variables and have no GitHub token.
+- Custom installs run before Freehand starts. Only use trusted commands and prefer installs without install scripts.
 - The workflow posts findings before the next review of the same PR starts. The review job can comment but cannot push.
 - A separate job runs no PR code. It reads the result as data, publishes the check, resolves the bot's own threads and labels the PR.

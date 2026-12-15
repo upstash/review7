@@ -1,6 +1,6 @@
 name: review7
 
-# Reviews a pull request with GPT-6.3 Astra. Call it from a repo's pull_request workflow; see the README for the caller.
+# Reviews a pull request with GPT-6.3 Astra through Freehand. Call it from a repo's pull_request workflow; see the README for the caller.
 on:
   workflow_call:
     inputs:
@@ -242,14 +242,12 @@ jobs:
             exit 1
           fi
 
-      - name: Install Codex and enable the Linux sandbox
+      - name: Install Freehand
         if: steps.scope.outputs.skip != 'true'
         working-directory: ${{ runner.temp }}
         run: |
-          npm install --prefix tools --ignore-scripts --no-audit --no-fund @openai/codex@0.177.4
-          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
+          python3 -m venv freehand
+          freehand/bin/pip install --quiet --disable-pip-version-check freehand-ai==0.1.5
 
       # Read-only copies of related repos, so the reviewer can check contracts across them. Skipped when the token
       # secret is missing or a clone fails; the token is removed from the clones' git config. Runs before any install,
@@ -370,37 +368,30 @@ jobs:
         run: |
           set -eo pipefail
           umask 077
-          CODEX_HOME=$(mktemp -d "$RUNNER_TEMP/review7.XXXXXXXX")
-          export CODEX_HOME
-          trap 'rm -f "$CODEX_HOME/auth.json"' EXIT
-          # Only the login host has the refresh token. Keep the runner's session outside the shell sandbox.
-          printf '%s' "$SESSION" | base64 -d | jq -ce '
-            select(.auth_mode == "chatgpt" and .tokens.refresh_token == "" and (.tokens.access_token | length > 0))
-          ' > "$CODEX_HOME/auth.json"
+          FREEHAND_HOME=$(mktemp -d "$RUNNER_TEMP/freehand.XXXXXXXX")
+          export FREEHAND_HOME
+          # Only the login host has the refresh token. The access token draws on that ChatGPT plan's Codex allowance.
+          REVIEW7_TOKEN=$(printf '%s' "$SESSION" | base64 -d | jq -er '
+            select(.auth_mode == "chatgpt" and .tokens.refresh_token == "") | .tokens.access_token | select(length > 0)')
+          export REVIEW7_TOKEN
           unset SESSION
-          cat > "$CODEX_HOME/config.toml" <<EOF
-          cli_auth_credentials_store = "file"
-          forced_login_method = "chatgpt"
-          agents.enabled = false
-          features.apps = false
-          web_search = "disabled"
-          allow_login_shell = false
-          default_permissions = "review"
-          [permissions.review]
-          extends = ":workspace"
-          [permissions.review.filesystem]
-          "$CODEX_HOME" = "deny"
+          # Codex's own ChatGPT route. Commands the reviewer runs don't inherit *TOKEN* variables.
+          cat > "$FREEHAND_HOME/config.json" <<EOF
+          {"provider": "openai-responses", "api_base": "https://chatgpt.com/backend-api/codex", "auth": "api_key",
+           "api_key_env": "REVIEW7_TOKEN", "model": "gpt-6.3-astra", "reasoning_effort": "high",
+           "shell_environment_policy": {"ignore_default_excludes": false}}
           EOF
-          printf '%s' "$SCHEMA" > "$CODEX_HOME/schema.json"
           # Keep model and tool output out of the Actions command stream.
-          if ! setpriv --no-new-privs "$RUNNER_TEMP/tools/node_modules/.bin/codex" exec \
-            --ephemeral --strict-config -m gpt-6.3-astra -c model_reasoning_effort=high \
-            --output-schema "$CODEX_HOME/schema.json" -o "$CODEX_HOME/result" - \
-            <<< "$PROMPT" > /dev/null 2> "$CODEX_HOME/review.log"; then
-            echo "::error::Codex review failed. Check the Review7 device session, model access and usage limits."
+          if ! "$RUNNER_TEMP/freehand/bin/freehand" -p - > "$FREEHAND_HOME/result" 2> "$FREEHAND_HOME/review.log" <<< "$PROMPT
+          Reply with only one JSON object matching this schema, no prose and no code fences:
+          $SCHEMA"; then
+            echo "::error::Freehand review failed. Check the Review7 device session, model access and usage limits."
             exit 1
           fi
-          result=$(jq -ce 'select(.findings | type == "array")' "$CODEX_HOME/result")
+          result=$(sed '/^```/d' "$FREEHAND_HOME/result" | jq -ce 'select([(.findings, .open_bugs, .open_questions, .fixed | type == "array"),
+            (.minutes | type == "number"), (.needs_human | type == "boolean"), (.reason, .focus | type == "string"),
+            (.open_bugs + .open_questions + .fixed | all(type == "number")),
+            (.findings | all(type == "object" and (.path | type == "string") and (.line | type == "number") and (.body | type == "string")))] | all)')
           echo "final-message=$result" >> "$GITHUB_OUTPUT"
 
       # Publish before releasing the per-PR lock so a queued review sees these threads.
