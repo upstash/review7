@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 const source = await Bun.file('.github/workflows/review.yml').text()
 const workflow = Bun.YAML.parse(source)
 const steps = workflow.jobs.review.steps
-const login = steps.find(s => s.name === 'Check Freehand subscription login')
+const install = steps.find(s => s.name === 'Install Freehand and the Linux sandbox')
 const review = steps.find(s => s.id === 'review')
 
 function run(script, env) {
@@ -28,77 +28,46 @@ function run(script, env) {
   }
 }
 
-test('review history works without gh --slurp and rejects incomplete pagination', () => {
-  const fetch = steps.find(s => s.id === 'scope').run.split('\n').find(line => line.includes('> reviews.json'))
-  expect(fetch).not.toContain('--slurp')
-  for (const [pages, expected] of [['[]', []], ['[1,2]', [1,2]], ['[1]\n[2,3]', [1,2,3]]]) {
-    const p = run(`gh() { echo '${pages}'; }\n${fetch}\ncat reviews.json`, {})
-    expect(p.status).toBe(0)
-    expect(JSON.parse(p.log)).toEqual(expected)
-  }
-  const partial = run(`gh() { echo '[1]'; return 1; }\n${fetch}\necho success`, {})
-  expect(partial.status).toBe(1)
-  expect(partial.log).not.toContain('success')
-})
-
-test('all reviews use the Freehand runner without a caller model secret', async () => {
-  expect(workflow.jobs.review['runs-on']).toEqual({ group: 'review7-freehand' })
-  expect(source).not.toMatch(/OPENAI_API_KEY|secrets\.(REVIEW7_CODEX_SESSION|CLAUDE_CODE_OAUTH_TOKEN)|@openai\/codex|CODEX_HOME/)
-  expect(steps.indexOf(login)).toBeGreaterThan(-1)
-  expect(steps.indexOf(login)).toBeLessThan(steps.indexOf(review))
-  expect(review.run).toContain("'auth': 'chatgpt'")
-  const caller = Bun.YAML.parse(await Bun.file('.github/workflows/review7.yml').text()).jobs.review7
-  expect(caller.secrets).toBeUndefined()
-  expect(caller.uses).toBe('upstash/review7/.github/workflows/review.yml@main')
+test('every review runs Freehand on a GitHub-hosted runner with the Codex session', () => {
+  expect(workflow.jobs.review['runs-on']).toBe('ubuntu-latest')
+  expect(source).not.toMatch(/OPENAI_API_KEY|secrets\.CLAUDE_CODE_OAUTH_TOKEN|@openai\/codex|CODEX_HOME|codex exec/)
+  expect(install.run).toContain('freehand-ai==0.1.5')
+  expect(steps.indexOf(install)).toBeLessThan(steps.indexOf(review))
+  expect(review.env.SESSION).toBe('${{ secrets.REVIEW7_CODEX_SESSION }}')
+  expect(review.run).toContain("'auth': 'none'")
 })
 
 // Exercise the real sandbox and Freehand loop, replacing only the model transport. No login or API request.
 const python = process.env.REVIEW7_FREEHAND_PYTHON
-const local = step => step.run.replace('/opt/review7/bin/python', '"$PYTHON"')
-
-test.skipIf(!python)('missing plan login fails even if the host has an API key', () => {
-  const p = run(local(login), { PYTHON: python, OPENAI_API_KEY: 'synthetic-only' })
-  expect(p.status).toBe(1)
-  expect(p.log).toContain('freehand login chatgpt')
-  expect(p.log).not.toContain('synthetic-only')
-  expect(p.output).toBe('')
-})
+const local = step => step.run.replace('"$RUNNER_TEMP/freehand/bin/python"', '"$PYTHON"')
+const session = (tokens, mode = 'chatgpt') => Buffer.from(JSON.stringify({ auth_mode: mode,
+  tokens: { id_token: 'synthetic-id', access_token: 'synthetic-plan', account_id: 'synthetic-account', refresh_token: '', ...tokens } })).toString('base64')
 
 const offline = String.raw`
-from freehand.runtime import auth, providers
-from freehand.runtime.compaction import SummaryRequest
-
-def plan_login(self, force_refresh=False):
-    assert self.root == Path(temp) / '.freehand'
-    return 'synthetic-plan'
-
-auth.Store.access_token = plan_login
-
 def respond(agent, url, headers, body, stream):
-    assert agent.cfg['auth'] == 'chatgpt' and headers['Authorization'] == 'Bearer synthetic-plan'
+    assert headers['Authorization'] == 'Bearer synthetic-plan' and headers['ChatGPT-Account-Id'] == 'synthetic-account'
+    assert 'SESSION' not in os.environ
     assert body['stream'] and not body['store']
-    assert url == 'https://api.openai.com/v1/responses'
+    assert url == 'https://chatgpt.com/backend-api/codex/responses'
     assert body['model'] == 'gpt-6.3-astra' and body['reasoning']['effort'] == 'high'
     assert body['text']['format']['strict'] and body['text']['format']['schema'] == schema
     checkpoint = agent.provider.body(SummaryRequest(agent), True)
     assert 'text' not in checkpoint and not checkpoint['tools']
-    namespace, = body['tools']
-    assert namespace['type'] == 'namespace' and namespace['name'] == 'review'
-    tool, = namespace['tools']
+    tool, = body['tools']
     assert tool['name'] == 'bash'
     description = tool['description']
     assert 'nohup' not in description and 'foreground' in description and '300' in description
     outputs = [x['output'] for x in body['input'] if x.get('type') == 'function_call_output']
     timeout = bool(os.environ.get('TIMEOUT'))
     if not outputs:
-        command = 'set -e; test -z "$OPENAI_API_KEY$FREEHAND_HOME"; test ! -e "' + str(Path.cwd()) + '/config.json"; cat "' + temp + '/pr/pr.diff"; fixture-tool; node test.js'
+        command = 'set -e; test -z "$OPENAI_API_KEY$SESSION"; test ! -e "' + str(Path.cwd()) + '/config.json"; cat "' + temp + '/pr/pr.diff"; fixture-tool; node test.js'
         if timeout:
             command = 'echo failed-before-hang; sleep 5'
-        item = {'type':'function_call','call_id':'fixture','name':'bash','namespace':'review',
+        item = {'type':'function_call','call_id':'fixture','name':'bash',
                 'arguments':json.dumps({'command':command,'timeout_s':1 if timeout else 10,'description':'Run fixture'})}
     else:
         call, = [x for x in body['input'] if x.get('type') == 'function_call']
-        assert call['name'] == 'bash' and call['namespace'] == 'review'
+        assert call['name'] == 'bash'
         output, = outputs
         if timeout:
             assert 'failed-before-hang' in output and 'timed out' in output
@@ -123,10 +92,10 @@ for (const [mode, title] of Object.entries({
   test.skipIf(!python)(`Freehand runner ${title}`, () => {
     const invalid = mode === 'invalid'
     const script = local(review)
-      .replace('reviewer = Reviewer(Path.cwd())', () => offline + '\nreviewer = Reviewer(Path.cwd())')
+      .replace('post = providers._post', () => offline + '\npost = providers._post')
     expect(script).toContain('providers._post = respond')
     const p = run(script, { PYTHON: python, OPENAI_API_KEY: 'synthetic-only', INVALID: invalid ? '1' : '',
-      TIMEOUT: mode === 'timeout' ? '1' : '', PROMPT: 'Review the fixture', SCHEMA: review.env.SCHEMA })
+      TIMEOUT: mode === 'timeout' ? '1' : '', PROMPT: 'Review the fixture', SCHEMA: review.env.SCHEMA, SESSION: session({}) })
     expect(p.log).not.toContain('synthetic-only')
     expect(p.log).not.toContain('synthetic-plan')
     expect(p.status).toBe(invalid ? 1 : 0)
@@ -138,3 +107,12 @@ for (const [mode, title] of Object.entries({
     }
   }, 35000)
 }
+
+test.skipIf(!python)('rejects a session that could refresh itself or is not a ChatGPT login', () => {
+  for (const bad of [session({ refresh_token: 'synthetic-refresh' }), session({}, 'apikey'), session({ access_token: '' })]) {
+    const p = run(local(review), { PYTHON: python, PROMPT: 'x', SCHEMA: review.env.SCHEMA, SESSION: bad })
+    expect(p.status).toBe(1)
+    expect(p.output).toBe('')
+    expect(p.log).not.toContain('synthetic-refresh')
+  }
+}, 35000)

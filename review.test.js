@@ -233,7 +233,7 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     // Roll back to a revision with a pre-existing check. Never reuse its stale, now-resolved findings.
     const stub = `gh() {
       case "$*" in
-        *reviews?*) echo '[]' ;;
+        *reviews?*) echo '[[]]' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$HEAD" ;;
         *) : ;;
@@ -250,7 +250,7 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     // The rollback's own run can be skipped if a clean base merge reaches the branch immediately.
     const burst = `gh() {
       case "$*" in
-        *reviews?*) echo '[]' ;;
+        *reviews?*) echo '[[]]' ;;
         *HEAD_REF_FORCE_PUSHED_EVENT*) echo rewrite2 ;;
         *graphql*) echo '{"id":4910314548,"resolved":true}' ;;
         *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[],"rewrite":"rewrite1"}' ;;
