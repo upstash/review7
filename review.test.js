@@ -345,3 +345,19 @@ test('one finding outside the diff posts the rest inline, one by one', async () 
   expect(comments.map(c => c.line)).toEqual([3])
   expect(fallbacks).toHaveLength(1)
 })
+
+test('comments open with the kind and a colored severity, then title, details and fix', async () => {
+  const { run, bulk } = fixture()
+  await run({ findings: [
+    { kind: 'bug', severity: 'medium', path: 'a.js', line: 3, title: 'Rows vanish', body: 'Filter a frozen view.\n', fix: 'Keep them.' },
+    { kind: 'question', severity: 'low', path: 'a.js', line: 9, title: 'Which order?', body: 'Two orders work.', fix: '' }] })
+  expect(bulk[0].map(c => c.body)).toEqual([
+    '_🐛 Bug_ | _🟡 Medium_\n\n**Rows vanish**\n\nFilter a frozen view.\n\n**Fix:** Keep them.',
+    '_❓ Question_ | _🔵 Low_\n\n**Which order?**\n\nTwo orders work.'])
+})
+
+test('a multi-line fix starts its own paragraph and a blank title is dropped', async () => {
+  const { run, bulk } = fixture()
+  await run({ findings: [{ kind: 'bug', severity: 'high', path: 'a.js', line: 3, title: '  ', body: 'Breaks.', fix: '- a\n- b' }] })
+  expect(bulk[0][0].body).toBe('_🐛 Bug_ | _🟠 High_\n\nBreaks.\n\n**Fix:**\n\n- a\n- b')
+})
