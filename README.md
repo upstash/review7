@@ -6,16 +6,16 @@ On each PR it:
 
 - **Reviews the whole PR** when it opens, leaves draft or is reopened, and whenever someone adds the `review7` label (the label comes straight back off).
 - **Re-reviews only the new commits** after each push, looking for bugs they bring in. Merges from the base branch don't count; a push with nothing new reuses the previous check.
-- **Posts bugs as inline comments**, plus questions it couldn't settle. The reviewer can read library source and run local checks. It is asked not to repeat earlier threads. If GitHub rejects an inline location, the finding goes in a PR review instead.
+- **Posts bugs as inline comments**, each with a severity (🔴 critical, 🟠 high, 🟡 medium or 🔵 low). The reviewer can read library source and run local checks. It is asked not to repeat earlier threads. If GitHub rejects an inline location, the finding goes in a PR review instead.
 - **Resolves its own comments** once a push fixes them.
-- **Shows the next action** in a GitHub check named `Review7`. The summary lists outstanding findings, estimated human review minutes, why the change does or does not need another person and where to focus.
+- **Shows the next action** in a GitHub check named `Review7`. The summary lists outstanding findings, estimated human review minutes, and why the change does or does not need another person.
 
 Each reviewed PR gets one label, in order of precedence:
 
 | Label | What to do |
 |---|---|
 | `review: needs fixes` | Fix outstanding bugs or address a human change request. |
-| `review: needs human` | Answer an open question, get another person's judgment or re-review an expanded change. |
+| `review: needs human` | Get another person's judgment, re-review an expanded change or answer an open question from an older review. |
 | `review: clear` | No outstanding findings or additional review recommended. |
 
 Fixes and human review have a **neutral** check conclusion. Only clear is green. Review7 is advisory: it never approves, dismisses an approval, merges or overrides branch protection. It skips drafts, bots and forks unless a person explicitly requests a review on a same-repo draft with `review7`.

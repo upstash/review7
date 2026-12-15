@@ -334,21 +334,20 @@ jobs:
             ${{ inputs.context }}
             ${{ steps.scope.outputs.focus }}
 
-            Report only concrete new bugs and important unanswered questions. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed, except a fixed bug reintroduced at this head: report it as a new finding. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Write `title` as one short sentence naming the problem. In `body`, explain what breaks and how to reproduce it in short Markdown paragraphs (two or three sentences each), with `code` for identifiers and a list for multiple steps or cases. Put the fix, or what would settle a question, in `fix`.
-            In `fixed`, list only numeric IDs of unresolved `github-actions` threads clearly fixed at this head. For earlier issues still requiring action, list their numeric unresolved thread IDs (or review IDs for findings outside the diff) in `open_bugs` or `open_questions`. Use an empty list if none. Never include new findings there.
+            Report only concrete new bugs you confirmed from the code, related repos, tests or a local run. Never ask questions; if you can't confirm a bug, skip it. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed, except a fixed bug reintroduced at this head: report it as a new finding. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Severity: critical is data loss, a security hole or an outage; high is a wrong result on the main path; medium is a wrong result on input real users hit; low is a rare edge case. `title` is one short sentence naming the problem, `body` explains what breaks and how to reproduce it in short Markdown paragraphs, and `fix` says how to fix it.
+            In `fixed`, list the numeric IDs of unresolved `github-actions` threads fixed at this head. For earlier findings that still need action, list their numeric unresolved thread IDs (or review IDs for findings outside the diff) in `open_bugs`, or in `open_questions` if the finding is a question. Use an empty list if none. Never include new findings there.
 
-            Separately, even if correct, does this whole change need another human's judgment? Consider consequences, impact, recovery and decisions the author should not make alone. Estimate review minutes, explain why in one sentence, and give the most useful specific thing to check in `focus` (empty for routine work).
-            If pr.md names an active human approval, judge only the change since that approval for `needs_human`. Ask for re-review if intent, scope or risk expanded, or you cannot tell. Fixes within requested feedback need no repeat approval. Never approve or merge.
+            Separately: even with no bugs, does this change still need a human look, because it touches something critical or makes a call the author shouldn't make alone? Set `needs_human`, estimate review minutes, and give the reason in one sentence.
+            If pr.md names an active human approval, judge only the change since that approval for `needs_human`. Ask for re-review if intent, scope or risk expanded, or you can't tell. Fixes within requested feedback need no repeat approval. Never approve or merge.
           SCHEMA: |
             {
               "type": "object", "additionalProperties": false,
-              "required": ["findings", "open_bugs", "open_questions", "minutes", "needs_human", "reason", "focus", "fixed"],
+              "required": ["findings", "open_bugs", "open_questions", "minutes", "needs_human", "reason", "fixed"],
               "properties": {
                 "findings": {"type": "array", "items": {
                   "type": "object", "additionalProperties": false,
-                  "required": ["kind", "path", "line", "severity", "title", "body", "fix"],
+                  "required": ["path", "line", "severity", "title", "body", "fix"],
                   "properties": {
-                    "kind": {"type": "string", "enum": ["bug", "question"]},
                     "path": {"type": "string"},
                     "line": {"type": "integer", "minimum": 1},
                     "severity": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
@@ -361,7 +360,6 @@ jobs:
                 "open_questions": {"type": "array", "items": {"type": "integer"}},
                 "minutes": {"type": "integer", "minimum": 1},
                 "needs_human": {"type": "boolean"},
-                "focus": {"type": "string"},
                 "reason": {"type": "string"},
                 "fixed": {"type": "array", "items": {"type": "integer"}}
               }
@@ -391,7 +389,7 @@ jobs:
             exit 1
           fi
           result=$(sed '/^```/d' "$FREEHAND_HOME/result" | jq -ce 'select([(.findings, .open_bugs, .open_questions, .fixed | type == "array"),
-            (.minutes | type == "number"), (.needs_human | type == "boolean"), (.reason, .focus | type == "string"),
+            (.minutes | type == "number"), (.needs_human | type == "boolean"), (.reason | type == "string"),
             (.open_bugs + .open_questions + .fixed | all(type == "number")),
             (.findings | all(type == "object" and (.path | type == "string") and (.line | type == "number") and (.body | type == "string") and ([.title, .fix] | all(. == null or type == "string"))))] | all)')
           echo "final-message=$result" >> "$GITHUB_OUTPUT"
@@ -420,14 +418,13 @@ jobs:
             rating.rewrite = process.env.REWRITE
             if (process.env.UNVERIFIED === 'true') rating.needs_human = true
             const badges = { critical: '🔴 Critical', high: '🟠 High', medium: '🟡 Medium', low: '🔵 Low' }
-            const items = findings.map(({ path, line, severity, kind, title, body, fix }) => {
+            const items = findings.map(({ path, line, severity, title, body, fix }) => {
               title = title?.trim().replace(/\s+/g, ' ')
               fix = fix?.trim()
               // A multi-line fix may open with a list or code block, which needs its own paragraph.
-              const label = `**${kind === 'question' ? 'To settle' : 'Fix'}:**`
-              return { path, line, ids: kind === 'bug' ? rating.open_bugs : rating.open_questions,
-                body: [`_${kind === 'question' ? '❓ Question' : '🐛 Bug'}_ | _${Object.hasOwn(badges, severity) ? badges[severity] : severity}_`,
-                  title && `**${title}**`, body.trim(), fix && (fix.includes('\n') ? `${label}\n\n${fix}` : `${label} ${fix}`)]
+              return { path, line, ids: rating.open_bugs,
+                body: [`_${Object.hasOwn(badges, severity) ? badges[severity] : severity}_`,
+                  title && `**${title}**`, body.trim(), fix && (fix.includes('\n') ? `**Fix:**\n\n${fix}` : `**Fix:** ${fix}`)]
                   .filter(Boolean).join('\n\n') }
             })
             // Post every finding in one review, so they show up together like a person's review.
@@ -513,13 +510,12 @@ jobs:
               const prior = result.check ? (await checks.get({ ...repo, check_run_id: result.check })).data : existing
               if (!prior) return
               state = JSON.parse(prior.external_id.slice(prefix.length))
-              // Rebuild the findings line on every human decision, keeping the estimate, rationale and focus.
+              // Rebuild the findings line on every human decision, keeping the estimate and rationale.
               summary = prior.output.summary.split('\n').slice(1).join('\n')
             } else {
-              const { open_bugs, open_questions, minutes, reason, focus, needs_human, approved } = result
+              const { open_bugs, open_questions, minutes, reason, needs_human, approved } = result
               state = { bugs: open_bugs, questions: open_questions, human: needs_human, approved, rewrite: result.rewrite }
               summary = `**Estimated review:** ${minutes} min\n\n${reason}`
-              if (focus.trim()) summary += `\n\n**Focus your review on:** ${focus}`
             }
 
             const resolved = new Set()
