@@ -11,7 +11,7 @@ function fixture() {
   const context = { repo: { owner: 'demo', repo: 'app' }, issue: { number: 7 } }
   const labels = new Set(['other', 'effort: 4', 'risk: high', 'review: light'])
   const equivalents = {}
-  const reviews = [], checks = [], resolved = [], comments = [], fallbacks = []
+  const reviews = [], checks = [], resolved = [], comments = [], fallbacks = [], bulk = []
   const pr = { head: { sha: 'a' }, state: 'open' }
   const github = {
     rest: {
@@ -22,7 +22,14 @@ function fixture() {
           if (f.line === 404) throw { status: 422 }
           return { data: { id: 4910314547 + comments.push(f) } }
         },
-        createReview: f => ({ data: { id: 1 + fallbacks.push(f) } }),
+        createReview(f) {
+          if (!f.comments) return { data: { id: 1 + fallbacks.push(f) } }
+          if (f.comments.some(c => c.line === 404)) throw { status: 422 }
+          const posted = f.comments.map(c => ({ ...c, id: 4910314547 + comments.push(c) }))
+          bulk.push(posted)
+          return { data: { id: 100 + bulk.length } }
+        },
+        listCommentsForReview: ({ review_id }) => [...bulk[review_id - 101]].reverse(),
       },
       issues: {
         listLabelsOnIssue: () => [...labels].map(name => ({ name })),
@@ -58,7 +65,7 @@ function fixture() {
     await record(github, context, { env }, core)
     return checks.at(-1)
   }
-  return { labels, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks }
+  return { labels, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk }
 }
 
 const approval = { user: { type: 'User', id: 2 }, state: 'APPROVED', commit_id: 'a' }
@@ -315,4 +322,26 @@ test('findings outside the diff have independent IDs on the next review', async 
   const state = JSON.parse(check.external_id.slice('review7:7:'.length))
   const next = await run({ open_bugs: state.bugs, open_questions: state.questions })
   expect(next.output.summary).toContain('1 issue to fix, 1 open question')
+})
+
+test('findings go out as one review, with each comment tracked by its own ID', async () => {
+  const { run, bulk, fallbacks, checks } = fixture()
+  const findings = [['bug', 'a.js', 3], ['question', 'b.js', 5], ['bug', 'a.js', 9]].map(([kind, path, line]) =>
+    ({ kind, severity: 'medium', path, line, body: `${kind} at ${line}` }))
+  await run({ findings })
+  expect(bulk).toHaveLength(1)
+  expect(fallbacks).toHaveLength(0)
+  const state = JSON.parse(checks.at(-1).external_id.replace('review7:7:', ''))
+  const id = line => bulk[0].find(c => c.line === line).id
+  expect(state.bugs).toEqual([id(3), id(9)])
+  expect(state.questions).toEqual([id(5)])
+})
+
+test('one finding outside the diff posts the rest inline, one by one', async () => {
+  const { run, bulk, comments, fallbacks } = fixture()
+  const findings = [3, 404].map(line => ({ kind: 'bug', severity: 'low', path: 'a.js', line, body: String(line) }))
+  await run({ findings })
+  expect(bulk).toHaveLength(0)
+  expect(comments.map(c => c.line)).toEqual([3])
+  expect(fallbacks).toHaveLength(1)
 })
