@@ -421,25 +421,26 @@ jobs:
               ids: kind === 'bug' ? rating.open_bugs : rating.open_questions,
               body: `**${kind === 'question' ? 'Question: ' : ''}${severity}** · ${body}` }))
             // Post every finding in one review, so they show up together like a person's review.
-            let posted = !items.length
-            if (!posted) {
+            let review
+            if (items.length) {
               try {
-                const { data: review } = await github.rest.pulls.createReview({ ...pr, event: 'COMMENT',
-                  comments: items.map(({ path, line, body }) => ({ path, line, side: 'RIGHT', body })) })
-                const comments = await github.paginate(github.rest.pulls.listCommentsForReview,
-                  { ...context.repo, pull_number: pr.pull_number, review_id: review.id, per_page: 100 })
-                for (const item of items) {
-                  const i = comments.findIndex(c => c.path === item.path && c.body === item.body)
-                  if (i < 0) throw new Error(`Posted comment on ${item.path} not found`)
-                  item.ids.push(comments.splice(i, 1)[0].id)
-                }
-                posted = true
+                ({ data: review } = await github.rest.pulls.createReview({ ...pr, event: 'COMMENT',
+                  comments: items.map(({ path, line, body }) => ({ path, line, side: 'RIGHT', body })) }))
               } catch (error) {
                 // GitHub rejects the whole review if any line is outside the diff. Then post them one by one.
                 if (error.status !== 422) throw error
               }
             }
-            for (const { path, line, ids, body } of posted ? [] : items) {
+            if (review) {
+              const comments = await github.paginate(github.rest.pulls.listCommentsForReview,
+                { ...context.repo, pull_number: pr.pull_number, review_id: review.id, per_page: 100 })
+              for (const item of items) {
+                const i = comments.findIndex(c => c.path === item.path && c.body === item.body)
+                if (i < 0) throw new Error(`Posted comment on ${item.path} not found`)
+                item.ids.push(comments.splice(i, 1)[0].id)
+              }
+            }
+            for (const { path, line, ids, body } of review ? [] : items) {
               try {
                 const { data } = await github.rest.pulls.createReviewComment({ ...pr, path, line, side: 'RIGHT', body })
                 ids.push(data.id)
