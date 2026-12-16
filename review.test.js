@@ -59,7 +59,7 @@ function fixture() {
     const env = { ...workflow.env, HEAD: head, APPROVED: approved, PRIOR: '[4910314548,2,3]', EQUIVALENTS: JSON.stringify(equivalents) }
     if (input?.check) env.OUT = JSON.stringify(input)
     else if (input) {
-      env.OUT = JSON.stringify({ findings: [], open_bugs: [], open_questions: [], needs_human: false,
+      env.OUT = JSON.stringify({ findings: [], open_bugs: [], needs_human: false,
         minutes: 8, reason: 'Reason.', fixed: [], ...input })
       env.OUT = JSON.stringify(await publish(github, context, { env }))
     }
@@ -85,7 +85,7 @@ test('current human approval updates the same check, but bot approvals do not', 
   expect((await run()).output.title).toBe('Human review required')
 })
 
-test('bugs override human judgment and approval, earlier questions still need a human', async () => {
+test('bugs override human judgment and approval', async () => {
   const { run, reviews, labels, comments } = fixture()
   reviews.push(approval)
   const check = await run({ findings: [{ severity: 'high', path: 'a.js', line: 9, body: 'Broken' }],
@@ -96,8 +96,6 @@ test('bugs override human judgment and approval, earlier questions still need a 
   expect(check.output.summary).not.toContain('Focus')
   expect((await run()).conclusion).toBe('neutral')
   expect([...labels]).toEqual(['other', 'review: needs fixes'])
-  await run({ open_questions: [3] })
-  expect([...labels]).toEqual(['other', 'review: needs human'])
   expect((await run({})).conclusion).toBe('success')
 })
 
@@ -289,16 +287,13 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
 
 test('resolved findings are reconciled on same-head approval and reopened threads count again', async () => {
   const { run, reviews, resolved } = fixture()
-  // Question threads from before findings were bugs only still count until resolved.
-  expect((await run({ open_questions: [4910314548] })).output.title).toBe('Open questions')
+  expect((await run({ open_bugs: [4910314548] })).output.title).toBe('Fixes needed')
   resolved.push('thread0')
   reviews.push(approval)
   const approved = await run()
   expect(approved.output.summary).toContain('No outstanding issues')
   expect(approved.conclusion).toBe('success')
   resolved.pop()
-  expect((await run()).output.title).toBe('Open questions')
-  await run({ open_bugs: [4910314548] })
   expect((await run()).output.title).toBe('Fixes needed')
   resolved.push('thread0')
   expect((await run()).conclusion).toBe('success')
@@ -321,7 +316,7 @@ test('findings outside the diff have independent IDs on the next review', async 
   const check = await run({ findings })
   expect(fallbacks).toHaveLength(2)
   const state = JSON.parse(check.external_id.slice('review7:7:'.length))
-  const next = await run({ open_bugs: state.bugs, open_questions: state.questions })
+  const next = await run({ open_bugs: state.bugs })
   expect(next.output.summary).toContain('2 issues to fix')
 })
 
@@ -335,7 +330,7 @@ test('findings go out as one review, with each comment tracked by its own ID', a
   const state = JSON.parse(checks.at(-1).external_id.replace('review7:7:', ''))
   const id = line => bulk[0].find(c => c.line === line).id
   expect(state.bugs).toEqual([id(3), id(5), id(9)])
-  expect(state.questions).toEqual([])
+  expect(state).not.toHaveProperty('questions')
 })
 
 test('one finding outside the diff posts the rest inline, one by one', async () => {
@@ -377,4 +372,13 @@ test('findings posted one by one get the summary in its own review', async () =>
   await run({ findings: [404, 3].map(line => ({ severity: 'low', path: 'a.js', line, body: String(line) })), open_bugs: [4910314548] })
   expect(fallbacks).toHaveLength(1)
   expect(summaries[0].body).toContain('**Review7:** 3 issues to fix  \n')
+})
+
+test('questions tracked by an older review count as issues to fix', async () => {
+  const { run, checks } = fixture()
+  checks.push({ head_sha: 'a', id: 1, app: { slug: 'github-actions' }, output: { summary: 'old\n**Estimated review:** 5 min' },
+    external_id: 'review7:7:' + JSON.stringify({ bugs: [], questions: [4910314548], human: false, approved: '' }) })
+  const check = await run()
+  expect(check.output.title).toBe('Fixes needed')
+  expect(JSON.parse(check.external_id.slice('review7:7:'.length))).toEqual({ bugs: [4910314548], human: false, approved: '' })
 })

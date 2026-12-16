@@ -15,7 +15,7 @@ Each reviewed PR gets one label, in order of precedence:
 | Label | What to do |
 |---|---|
 | `review: needs fixes` | Fix outstanding bugs or address a human change request. |
-| `review: needs human` | Get another person's judgment, re-review an expanded change or answer an open question from an older review. |
+| `review: needs human` | Get another person's judgment or re-review an expanded change. |
 | `review: clear` | No outstanding findings or additional review recommended. |
 
 Fixes and human review have a **neutral** check conclusion. Only clear is green. Review7 is advisory: it never approves, dismisses an approval, merges or overrides branch protection. It skips drafts, bots and forks unless a person explicitly requests a review on a same-repo draft with `review7`.
