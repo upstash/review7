@@ -12,19 +12,25 @@ function fixture() {
   const labels = new Set(['other', 'effort: 4', 'risk: high', 'review: light'])
   const equivalents = {}
   const reviews = [], checks = [], resolved = [], comments = [], fallbacks = [], bulk = [], summaries = []
+  const edits = []
+  const url = 'https://github.com/demo/app/pull/7'
   const pr = { head: { sha: 'a' }, state: 'open' }
   const github = {
     rest: {
       pulls: {
         get: () => ({ data: pr }),
-        listReviews: () => reviews,
+        listReviews: () => [...reviews, ...fallbacks],
         createReviewComment(f) {
           if (f.line === 404) throw { status: 422 }
           return { data: { id: 4910314547 + comments.push(f) } }
         },
         createReview(f) {
-          if (!f.comments && f.body.startsWith(workflow.env.SUMMARY)) return { data: { id: 900 + summaries.push(f) } }
-          if (!f.comments) return { data: { id: 1 + fallbacks.push(f) } }
+          if (!f.comments) {
+            const id = 2 + fallbacks.length
+            fallbacks.push({ ...f, id, html_url: `${url}#pullrequestreview-${id}` })
+            return { data: { id } }
+          }
+          expect(f.body).toBeUndefined()
           if (f.comments.some(c => c.line === 404)) throw { status: 422 }
           const posted = f.comments.map(c => ({ ...c, id: 4910314547 + comments.push(c) }))
           bulk.push(posted)
@@ -33,6 +39,15 @@ function fixture() {
         listCommentsForReview: ({ review_id }) => [...bulk[review_id - 101]].reverse(),
       },
       issues: {
+        listComments: () => summaries,
+        createComment({ issue_number, body }) {
+          expect(issue_number).toBe(7)
+          summaries.push({ id: 901 + summaries.length, body, user: { login: 'github-actions[bot]' } })
+        },
+        updateComment({ comment_id, body }) {
+          edits.push(comment_id)
+          summaries.find(c => c.id === comment_id).body = body
+        },
         listLabelsOnIssue: () => [...labels].map(name => ({ name })),
         getLabel() {},
         removeLabel: ({ name }) => labels.delete(name),
@@ -48,15 +63,18 @@ function fixture() {
     paginate: (fn, args) => fn(args),
     graphql(query, { id }) {
       if (id) return resolved.push(id)
-      const nodes = ['github-actions', 'alice'].map((login, i) => ({
-        id: `thread${i}`, isResolved: resolved.includes(`thread${i}`), comments: { nodes: [{ fullDatabaseId: String(4910314548 + i), author: { login } }] },
-      }))
+      const nodes = Array.from({ length: Math.max(2, comments.length) }, (_, i) => {
+        const fullDatabaseId = String(4910314548 + i)
+        const first = { fullDatabaseId, author: { login: i === 1 && !comments[i] ? 'alice' : 'github-actions' },
+          body: comments[i]?.body || '_🟡 Medium_\n\n**Prior issue**', url: `${url}#discussion_r${fullDatabaseId}` }
+        return { id: `thread${i}`, isResolved: resolved.includes(`thread${i}`), comments: { nodes: [first] } }
+      })
       return { repository: { pullRequest: { reviewThreads: { nodes, pageInfo: {} } } } }
     },
   }
   const core = { summary: { addRaw: () => ({ write() {} }) } }
   async function run(input, head = pr.head.sha, approved = '') {
-    const env = { ...workflow.env, HEAD: head, APPROVED: approved, PRIOR: '[4910314548,2,3]', EQUIVALENTS: JSON.stringify(equivalents) }
+    const env = { ...workflow.env, HEAD: head, APPROVED: approved, PRIOR: JSON.stringify([4910314548, 2, 3, ...comments.map((_, i) => 4910314548 + i)]), EQUIVALENTS: JSON.stringify(equivalents) }
     if (input?.check) env.OUT = JSON.stringify(input)
     else if (input) {
       env.OUT = JSON.stringify({ findings: [], open_bugs: [], needs_human: false,
@@ -66,7 +84,7 @@ function fixture() {
     await record(github, context, { env }, core)
     return checks.at(-1)
   }
-  return { github, context, labels, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk, summaries }
+  return { github, context, labels, edits, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk, summaries }
 }
 
 const approval = { user: { type: 'User', id: 2 }, state: 'APPROVED', commit_id: 'a' }
@@ -240,14 +258,18 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     const stub = `gh() {
       case "$*" in
         *reviews?*) echo '[[]]' ;;
+        *issues/*/comments*) echo '[{"user":{"login":"github-actions[bot]"},"body":"<!-- review7:summary -->old report"},{"user":{"login":"alice"},"body":"keep this"}]' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$HEAD" ;;
         *) : ;;
       esac
     }`
     const rollback = { ...env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_OUTPUT: `${cwd}/rollback`,
-      GITHUB_REPOSITORY: 'demo/app', PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
+      GITHUB_REPOSITORY: 'demo/app', SUMMARY: workflow.env.SUMMARY, PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
     execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: rollback, cwd })
+    const discussion = readFileSync(`${cwd}/pr/pr.md`, 'utf8')
+    expect(discussion).toContain('keep this')
+    expect(discussion).not.toContain('old report')
     const output = readFileSync(rollback.GITHUB_OUTPUT, 'utf8')
     expect(output).not.toContain('skip=true')
     expect(output).not.toContain('focus=')
@@ -358,20 +380,88 @@ test('a multi-line fix starts its own paragraph and a blank title is dropped', a
   expect(bulk[0][0].body).toBe('_🟠 High_\n\nBreaks.\n\n**Fix:**\n\n- a\n- b')
 })
 
-test('the review body carries the summary, and a review without findings still posts it', async () => {
-  const { run, bulk, summaries } = fixture()
-  await run({ findings: [{ severity: 'low', path: 'a.js', line: 3, title: 'T', body: 'B', fix: '' }], needs_human: true })
-  expect(bulk).toHaveLength(1)
-  expect(summaries).toHaveLength(0)
-  await run({})
-  expect(summaries.map(s => s.body)).toEqual([`${workflow.env.SUMMARY}\n**Review7:** No issues found  \n**Estimated review:** 8 min\n\nReason.`])
+test('a later push edits one comment with fixed, new and still-open findings', async () => {
+  const { run, pr, summaries, bulk, edits, resolved } = fixture()
+  const finding = (title, line) => ({ severity: 'medium', path: 'a.js', line, title, body: 'Details.' })
+  await run({ findings: [finding('First issue', 3), finding('Moved file', 6)] })
+  expect(summaries[0].body).toContain('0 fixed · 2 new · 2 remaining')
+  pr.head.sha = 'b'
+  await run({ findings: [finding('New issue', 9)], fixed: [4910314548, 999], open_bugs: [4910314549], needs_human: true })
+  expect(summaries).toHaveLength(1)
+  expect(edits).toEqual([901])
+  expect(resolved).toEqual(['thread0'])
+  expect(bulk.map(b => b.length)).toEqual([2, 1])
+  const { body } = summaries[0]
+  expect(body).toStartWith(workflow.env.SUMMARY)
+  expect(body).toContain('1 fixed · 1 new · 2 remaining')
+  expect(body).not.toContain('First issue')
+  expect(body).toContain('🟡 [Moved file](https://github.com/demo/app/pull/7#discussion_r4910314549)')
+  expect(body).toContain('[New issue](https://github.com/demo/app/pull/7#discussion_r4910314550)')
+  expect(body).toContain('Human review recommended')
+  expect(body).toContain('8 min')
+  expect(body).toContain('Reason.')
+  pr.head.sha = 'c'
+  await run({ fixed: [4910314549, 4910314550] })
+  expect(summaries[0].body).toContain('2 fixed · 0 new · 0 remaining')
+  expect(summaries[0].body).not.toContain('discussion_r')
+  expect(bulk).toHaveLength(2)
 })
 
-test('findings posted one by one get the summary in its own review', async () => {
-  const { run, fallbacks, summaries } = fixture()
-  await run({ findings: [404, 3].map(line => ({ severity: 'low', path: 'a.js', line, body: String(line) })), open_bugs: [4910314548] })
+test('clean reviews skip duplicate writes and never edit a marker copied by another user', async () => {
+  const { run, summaries, edits, fallbacks, bulk, reviews } = fixture()
+  const copied = `${workflow.env.SUMMARY}\nExample`
+  summaries.push({ id: 123, user: { login: 'alice' }, body: copied })
+  await run({ needs_human: true })
+  await run({ needs_human: true })
+  expect(edits).toEqual([])
+  expect(bulk).toHaveLength(0)
+  expect(fallbacks).toHaveLength(0)
+  expect(summaries[1].body).toContain('Human review required')
+  reviews.push(approval)
+  await run()
+  expect(edits).toEqual([902])
+  expect(summaries[0].body).toBe(copied)
+  expect(summaries[1].body).toContain('Human review complete')
+  expect(summaries[1].body).not.toContain('Reason.')
+  expect(summaries).toHaveLength(2)
+})
+
+test('the same summary links fallback reviews and inline threads across a clean merge', async () => {
+  const { run, fallbacks, summaries, pr } = fixture()
+  const first = await run({ findings: [404, 3].map(line => ({ severity: 'low', path: 'a.js', line, title: `Issue ${line}`, body: 'B' })) })
   expect(fallbacks).toHaveLength(1)
-  expect(summaries[0].body).toContain('**Review7:** 3 issues to fix  \n')
+  pr.head.sha = 'b'
+  await run({ check: first.id })
+  expect(summaries).toHaveLength(1)
+  expect(summaries[0].body).toContain('0 fixed · 2 new · 2 remaining')
+  expect(summaries[0].body).toContain('[Issue 404](https://github.com/demo/app/pull/7#pullrequestreview-2)')
+  expect(summaries[0].body).toContain('[Issue 3](https://github.com/demo/app/pull/7#discussion_r4910314548)')
+})
+
+test('human decisions refresh thread links and change requests without a review', async () => {
+  const { run, summaries, resolved, reviews } = fixture()
+  await run({ open_bugs: [4910314548] })
+  expect(summaries[0].body).toContain('discussion_r4910314548')
+  resolved.push('thread0')
+  reviews.push({ ...approval, user: { type: 'User', id: 2, login: 'alice' }, state: 'CHANGES_REQUESTED', html_url: 'https://example.com/review' })
+  await run()
+  expect(summaries[0].body).not.toContain('discussion_r')
+  expect(summaries[0].body).toContain('[Changes requested by alice](https://example.com/review)')
+  resolved.pop()
+  reviews.push(approval)
+  await run()
+  expect(summaries[0].body).toContain('discussion_r4910314548')
+  expect(summaries[0].body).not.toContain('Changes requested')
+})
+
+test('closed PRs and superseded heads never overwrite the current summary', async () => {
+  const { run, summaries, pr, edits } = fixture()
+  await run({})
+  await run({ needs_human: true }, 'old')
+  pr.state = 'closed'
+  await run({ needs_human: true })
+  expect(summaries).toHaveLength(1)
+  expect(edits).toHaveLength(0)
 })
 
 test('questions tracked by an older review count as issues to fix', async () => {
