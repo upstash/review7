@@ -66,7 +66,7 @@ function fixture() {
     await record(github, context, { env }, core)
     return checks.at(-1)
   }
-  return { labels, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk, summaries }
+  return { github, context, labels, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk, summaries }
 }
 
 const approval = { user: { type: 'User', id: 2 }, state: 'APPROVED', commit_id: 'a' }
@@ -381,4 +381,22 @@ test('questions tracked by an older review count as issues to fix', async () => 
   const check = await run()
   expect(check.output.title).toBe('Fixes needed')
   expect(JSON.parse(check.external_id.slice('review7:7:'.length))).toEqual({ bugs: [4910314548], human: false, approved: '' })
+})
+
+test('merge cleanup runs in the same queue as label updates and removes only Review7 labels', async () => {
+  const caller = Bun.YAML.parse(await Bun.file('.github/workflows/review7.yml').text())
+  expect(caller.on.pull_request.types).toContain('closed')
+  const { cleanup, finish } = workflow.jobs
+  expect(cleanup.concurrency).toEqual(finish.concurrency)
+  const remove = script(cleanup.steps[0])
+  for (const status of ['needs fixes', 'needs human', 'clear']) {
+    const { labels, github, context } = fixture()
+    labels.add('review7')
+    labels.add(`review: ${status}`)
+    labels.add('review: design')
+    labels.add('effort: 10')
+    await remove(github, context, { env: workflow.env })
+    await remove(github, context, { env: workflow.env })
+    expect([...labels]).toEqual(['other', 'review: design', 'effort: 10'])
+  }
 })

@@ -45,7 +45,7 @@ jobs:
   gate:
     name: Plan
     if: |
-      (github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'review7')) ||
+      (github.event_name == 'pull_request' && github.event.action != 'closed' && (github.event.action != 'labeled' || github.event.label.name == 'review7')) ||
       (github.event_name == 'pull_request_review' && (github.event.action == 'dismissed' || contains(fromJSON('["approved","changes_requested"]'), github.event.review.state)))
     runs-on: ubuntu-latest
     permissions:
@@ -339,7 +339,8 @@ jobs:
             Report only concrete new bugs you confirmed from the code, related repos, tests or a local run. Never ask questions. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed, except a fixed bug reintroduced at this head: report it as a new finding. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Severity: critical is data loss, a security hole or an outage; high is a wrong result on the main path; medium is a wrong result on input real users hit; low is a rare edge case. `title` is one short sentence naming the problem, `body` explains what breaks and how to reproduce it in short Markdown paragraphs, and `fix` says how to fix it.
             In `fixed`, list the numeric IDs of unresolved `github-actions` threads fixed at this head. For earlier findings that still need action, list their numeric unresolved thread IDs (or review IDs for findings outside the diff) in `open_bugs`. Use an empty list if none. Never include new findings there.
 
-            Separately: even with no bugs, does this change still need a human look, because it touches something critical or makes a call the author shouldn't make alone? Set `needs_human`, estimate review minutes, and give the reason in one sentence.
+            Separately: even with no bugs, does this change still need a human look, because it touches something critical or makes a call the author shouldn't make alone? Set `needs_human` and give the reason in one sentence.
+            Estimate `minutes` for a maintainer to read the relevant diff and check the findings. Allow 1–3 minutes for a small fix, 5–10 for a focused feature, and more only for broad changes. Exclude setup, CI and manual testing.
             If pr.md names an active human approval, judge only the change since that approval for `needs_human`. Ask for re-review if intent, scope or risk expanded, or you can't tell. Fixes within requested feedback need no repeat approval.
           SCHEMA: |
             {
@@ -478,7 +479,7 @@ jobs:
     runs-on: ubuntu-latest
     # An approval must not displace the only pending result for this head.
     concurrency:
-      group: review7-record-${{ needs.gate.outputs.pr }}
+      group: review7-record-${{ github.event.pull_request.number }}
       queue: max
     permissions:
       contents: write
@@ -608,3 +609,25 @@ jobs:
               if (owned.test(name) && name !== label) await issues.removeLabel({ ...issue, name })
             }
             if (!labels.some(l => l.name === label)) await issues.addLabels({ ...issue, labels: [label] })
+
+  # Wait for any in-flight Record job so it cannot put a label back after cleanup.
+  cleanup:
+    name: Remove labels after merge
+    if: github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged
+    runs-on: ubuntu-latest
+    concurrency:
+      group: review7-record-${{ github.event.pull_request.number }}
+      queue: max
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { issues } = github.rest
+            const issue = { ...context.repo, issue_number: context.issue.number }
+            const owned = new RegExp(process.env.REVIEW7_LABELS)
+            const labels = await github.paginate(issues.listLabelsOnIssue, { ...issue, per_page: 100 })
+            for (const { name } of labels) {
+              if (name === 'review7' || owned.test(name)) await issues.removeLabel({ ...issue, name })
+            }
