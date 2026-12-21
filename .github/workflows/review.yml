@@ -36,7 +36,7 @@ on:
 # The labels review7 sets, including the older "review: ..." ones, so they can be cleared without touching others.
 env:
   REVIEW7_LABELS: '^effort: [1-5]$|^risk: (minimal|low|moderate|high|critical)$|^review: (light|normal|deep|clear|needs human|needs fixes)$'
-  # Starts the summary review7 puts in each review body.
+  # Identifies the editable PR comment and summaries in older review bodies.
   SUMMARY: '<!-- review7:summary -->'
 
 jobs:
@@ -175,7 +175,8 @@ jobs:
           {{.body}}
           '
             printf '\n## Comments\n'
-            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate --jq ".[] | \"\n### \(.user.login)\n\(.body)\""
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate |
+              jq -r '.[] | select(.user.login != "github-actions[bot]" or (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login)\n\(.body)"'
             jq -r '.[] | select((.body != "" or .state != "COMMENTED") and (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login) (review ID \(.id), \(.state) at \(.commit_id))\n\(.body)"' reviews.json
             [ -z "$approved" ] || printf '\nLast active human approval: %s. Read since-approval.diff for subsequent changes.\n' "$approved"
           } > pr.md
@@ -428,17 +429,11 @@ jobs:
                   title && `**${title}**`, body.trim(), fix && (fix.includes('\n') ? `**Fix:**\n\n${fix}` : `**Fix:** ${fix}`)]
                   .filter(Boolean).join('\n\n') }
             })
-            // The review body summarizes the outcome, so it shows on the PR and not only in the Review7 check.
-            // The marker keeps later reviews from reading it as a finding.
-            const issues = items.length + rating.open_bugs.length
-            const outcome = issues ? `${issues} issue${issues === 1 ? '' : 's'} to fix` : 'No issues found'
-            const summary = `${process.env.SUMMARY}\n**Review7:** ${outcome}${rating.needs_human ? ', needs a human look' : ''}  \n` +
-              `**Estimated review:** ${rating.minutes} min\n\n${rating.reason}`
             // Post every finding in one review, so they show up together like a person's review.
             let review
             if (items.length) {
               try {
-                ({ data: review } = await github.rest.pulls.createReview({ ...pr, event: 'COMMENT', body: summary,
+                ({ data: review } = await github.rest.pulls.createReview({ ...pr, event: 'COMMENT',
                   comments: items.map(({ path, line, body }) => ({ path, line, side: 'RIGHT', body })) }))
               } catch (error) {
                 // GitHub rejects the whole review if any line is outside the diff. Then post them one by one.
@@ -466,8 +461,7 @@ jobs:
                 ids.push(data.id)
               }
             }
-            if (!review) await github.rest.pulls.createReview({ ...pr, event: 'COMMENT', body: summary })
-            return rating
+            return { ...rating, added: items.length }
 
   # This job never runs PR code. Human review events only reconcile the existing check, without another model call.
   finish:
@@ -512,7 +506,7 @@ jobs:
             })
             const existing = check_runs.find(c => c.app?.slug === 'github-actions' && c.external_id?.startsWith(prefix))
             const result = JSON.parse(process.env.OUT || '{}')
-            let state, summary
+            let state, details
             if (result.check || !process.env.OUT) {
               // A clean base merge carries an earlier check. An approval updates only the check for this exact head.
               const prior = result.check ? (await checks.get({ ...repo, check_run_id: result.check })).data : existing
@@ -522,20 +516,22 @@ jobs:
               const { questions = [], ...rest } = state
               state = { ...rest, bugs: [...state.bugs, ...questions] }
               // Rebuild the findings line on every human decision, keeping the estimate and rationale.
-              summary = prior.output.summary.split('\n').slice(1).join('\n')
+              details = prior.output.summary.split('\n').slice(1).join('\n')
             } else {
               const { open_bugs, minutes, reason, needs_human, approved } = result
-              state = { bugs: open_bugs, human: needs_human, approved, rewrite: result.rewrite }
-              summary = `**Estimated review:** ${minutes} min\n\n${reason}`
+              state = { bugs: open_bugs, human: needs_human, approved, rewrite: result.rewrite, added: result.added, fixed: 0 }
+              details = `**Estimated review:** ${minutes} min\n\n${reason}`
             }
 
+            // Use the original comment URL even for outdated threads on deleted files.
+            const sources = new Map()
             const resolved = new Set()
             const fixed = result.fixed || []
             if (fixed.length || state.bugs.length) {
               const query = `query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
                 repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
                   reviewThreads(first:100, after:$cursor) { pageInfo { hasNextPage endCursor }
-                    nodes { id isResolved comments(first:1) { nodes { fullDatabaseId author { login } } } }
+                    nodes { id isResolved comments(first:1) { nodes { fullDatabaseId author { login } body url } } }
                   }
                 } }
               }`
@@ -545,23 +541,31 @@ jobs:
                 const { nodes, pageInfo } = repository.pullRequest.reviewThreads
                 for (const thread of nodes) {
                   const first = thread.comments.nodes[0]
-                  if (thread.isResolved) resolved.add(Number(first?.fullDatabaseId))
-                  if (thread.isResolved || first?.author?.login !== 'github-actions' || !fixed.includes(Number(first.fullDatabaseId))) continue
+                  if (!first) continue
+                  const id = Number(first.fullDatabaseId)
+                  sources.set(id, first)
+                  if (thread.isResolved) resolved.add(id)
+                  if (thread.isResolved || first.author?.login !== 'github-actions' || !fixed.includes(id)) continue
                   await github.graphql('mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id } } }', { id: thread.id })
+                  state.fixed++
                 }
                 cursor = pageInfo.hasNextPage && pageInfo.endCursor
               } while (cursor)
             }
-            const bugs = state.bugs.filter(id => !resolved.has(id)).length
+            const open = state.bugs.filter(id => !resolved.has(id))
+            const bugs = open.length
 
             // Use each person's last active decision. Comments do not cancel approvals, nor can a bot approve.
             const decisions = new Map()
             for (const r of await github.paginate(pulls.listReviews, { ...pr, per_page: 100 })) {
+              // A finding outside the diff has a review ID instead of an inline comment ID.
+              if (r.body && r.html_url && !sources.has(r.id)) sources.set(r.id, { body: r.body, url: r.html_url })
               if (r.user?.type === 'User' && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) decisions.set(r.user.id, r)
             }
             const reviews = [...decisions.values()]
             const approvals = reviews.filter(r => r.state === 'APPROVED').map(r => r.commit_id)
-            const requested = reviews.some(r => r.state === 'CHANGES_REQUESTED')
+            const requests = reviews.filter(r => r.state === 'CHANGES_REQUESTED')
+            const requested = requests.length > 0
             const equivalents = JSON.parse(process.env.EQUIVALENTS)
             function revision(sha) {
               while (equivalents[sha]) sha = equivalents[sha]
@@ -572,7 +576,7 @@ jobs:
             const findings = []
             if (requested) findings.push('Changes requested by a reviewer')
             if (bugs) findings.push(`${bugs} issue${bugs === 1 ? '' : 's'} to fix`)
-            summary = `**Findings:** ${findings.join(', ') || 'No outstanding issues'}  \n${summary}`
+            const summary = `**Findings:** ${findings.join(', ') || 'No outstanding issues'}  \n${details}`
             // An approval arriving after the snapshot is useful only for the current revision or
             // the baseline Astra actually compared. Never infer that later work stayed in scope.
             const unmatched = state.approved ? !covers(state.approved) : approvals.length > 0
@@ -609,6 +613,35 @@ jobs:
               if (owned.test(name) && name !== label) await issues.removeLabel({ ...issue, name })
             }
             if (!labels.some(l => l.name === label)) await issues.addLabels({ ...issue, labels: [label] })
+
+            // Record is serialized per PR. Only edit our own comment, never a copied marker.
+            const comments = await github.paginate(issues.listComments, { ...issue, per_page: 100 })
+            const marker = process.env.SUMMARY
+            const previous = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker))
+            const lines = [marker, `### Review7 · ${title}`]
+            // Older checks lack a breakdown. Preserve the last review's counts on human decisions.
+            const changes = state.added == null ? '' : `${state.fixed} fixed · ${state.added} new · `
+            lines.push(`${changes}${bugs} remaining`)
+            for (const id of open) {
+              const source = sources.get(id)
+              if (!source) {
+                lines.push(`- Finding ${id} (comment unavailable)`)
+                continue
+              }
+              const content = source.body.replace(/^`[^\n]+`\r?\n\r?\n/, '')
+              const badge = content.match(/^_([🔴🟠🟡🔵]) /u)?.[1] || ''
+              const text = content.replace(/^_[^\n]+_\s+/, '').split('\n')[0].trim().replace(/^\*\*(.+)\*\*$/, '$1')
+              const caption = text.slice(0, 160).replace(/([\\[\]`*_<>])/g, '\\$1').replaceAll('@', '@\u200b')
+              lines.push(`- ${badge} [${caption || `Finding ${id}`}](${source.url})`)
+            }
+            for (const r of requests) lines.push(`- [Changes requested by ${r.user.login}](${r.html_url})`)
+            if (fixes && human) lines.push('', '**Human review recommended**')
+            // A new approval supersedes the earlier request for human review.
+            if (!approved) lines.push('', details)
+            const body = lines.join('\n')
+            if (previous?.body === body || !await current()) return
+            if (previous) await issues.updateComment({ ...repo, comment_id: previous.id, body })
+            else await issues.createComment({ ...issue, body })
 
   # Wait for any in-flight Record job so it cannot put a label back after cleanup.
   cleanup:

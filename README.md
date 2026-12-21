@@ -8,7 +8,7 @@ On each PR it:
 - **Re-reviews only the new commits** after each push, looking for bugs they bring in. Merges from the base branch don't count; a push with nothing new reuses the previous check.
 - **Posts bugs as inline comments**, each with a severity (🔴 critical, 🟠 high, 🟡 medium or 🔵 low). The reviewer can read library source and run local checks. It is asked not to repeat earlier threads. If GitHub rejects an inline location, the finding goes in a PR review instead.
 - **Resolves its own comments** once a push fixes them.
-- **Shows the next action** in a GitHub check named `Review7`. The summary lists outstanding findings, estimated time for a focused code review, and why the change does or does not need another person.
+- **Keeps one summary comment per PR** alongside the `Review7` check. It shows how many issues the last review fixed or found, links each outstanding finding even when its diff is outdated, and gives the estimated review time and reason for human review. Only new findings get inline comments.
 
 Each reviewed PR gets one label, in order of precedence:
 
@@ -20,7 +20,7 @@ Each reviewed PR gets one label, in order of precedence:
 
 Fixes and human review have a **neutral** check conclusion. Only clear is green. Review7 is advisory: it never approves, dismisses an approval, merges or overrides branch protection. It skips drafts, bots and forks unless a person explicitly requests a review on a same-repo draft with `review7`.
 
-On pushes, Astra sees both the PR changes since the last bot review and the changes since the last active human approval. Fixes within the approved scope need no repeat approval. A broader change, a new risk or an approval that can no longer be compared calls for another look. Approvals, change requests and dismissals update the current head's check and label without running Astra again.
+On pushes, Astra sees both the PR changes since the last bot review and the changes since the last active human approval. Fixes within the approved scope need no repeat approval. A broader change, a new risk or an approval that can no longer be compared calls for another look. Approvals, change requests and dismissals update the summary, check and label without running Astra again.
 
 When a PR merges, Review7 removes its labels, including old effort and risk labels. Other labels stay in place. Existing callers need `closed` in their `pull_request` triggers for cleanup.
 
