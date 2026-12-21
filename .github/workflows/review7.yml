@@ -2,7 +2,7 @@ name: review7
 
 on:
   pull_request:
-    types: [opened, ready_for_review, reopened, synchronize, labeled]
+    types: [opened, ready_for_review, reopened, synchronize, labeled, closed]
   pull_request_review:
     types: [submitted, dismissed]
 
