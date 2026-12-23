@@ -85,9 +85,11 @@ jobs:
           # Fork PRs never get the secrets. Bot PRs and bot events (dependabot, changesets) are skipped, and so are drafts,
           # unless the label asked for a review; a bot may add it. A push that is no longer the head has a newer run.
           [ "$(jq -r .head.repo.full_name <<<"$pr")" = "$GITHUB_REPOSITORY" ] || run=false
-          if [ "$ACTION" != labeled ]; then
-            { [ "$SENDER_TYPE" = Bot ] || [ "$(jq -r .user.type <<<"$pr")" = Bot ] || [ "$(jq -r .draft <<<"$pr")" = true ]; } && run=false
-            [ "$ON_REQUEST" = true ] && [ "$GITHUB_EVENT_NAME" = pull_request ] && run=false
+          if [ "$GITHUB_EVENT_NAME" = pull_request_review ]; then
+            # A person's decision updates any earlier review, also on a bot's PR or a draft.
+            [ "$SENDER_TYPE" != Bot ] || run=false
+          elif [ "$ACTION" != labeled ]; then
+            { [ "$ON_REQUEST" = true ] || [ "$SENDER_TYPE" = Bot ] || [ "$(jq -r .user.type <<<"$pr")" = Bot ] || [ "$(jq -r .draft <<<"$pr")" = true ]; } && run=false
           elif [ "$ON_REQUEST" = true ]; then
             # Pushes start no run of their own here, so review the head as it is now.
             full=false EVENT_HEAD=$head

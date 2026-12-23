@@ -732,7 +732,9 @@ test('the plan reviews every ready PR and push, or only labeled PRs with on-requ
     expect(plan('synchronize', { onRequest })).toMatchObject({ run: 'false', cleared: true })
     expect(plan('labeled', { onRequest, sender: 'Bot', eventHead: 'old' })).toMatchObject({ run: 'true', full: 'false', head: 'a' })
     expect(plan('labeled', { onRequest, ...fork }).run).toBe('false')
-    expect(plan('submitted', { onRequest, event: 'pull_request_review' }).run).toBe('true')
+    const decision = { event: 'pull_request_review' }
+    for (const pr of [{}, bot, { draft: true }, { onRequest }]) expect(plan('submitted', { ...decision, ...pr }).run).toBe('true')
+    expect(plan('submitted', { ...decision, sender: 'Bot' }).run).toBe('false')
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }

@@ -26,7 +26,7 @@ When a PR merges, Review7 removes its labels, including old effort and risk labe
 
 ## Reviewing only on request
 
-With `on-request: true`, opening a PR or pushing to it starts no review. Add the `review7` label to get one, by hand or from a bot such as a GitHub App. It covers the commits since the last review, or the whole PR on the first request and when nothing new was pushed. A push clears the old review label, because it described an earlier commit.
+With `on-request: true`, opening a PR or pushing to it starts no review. Add the `review7` label to get one, by hand or from a bot such as a GitHub App. A new repo doesn't have the label yet, so create it once with `gh label create review7`. It covers the commits since the last review, or the whole PR on the first request and when nothing new was pushed. A push clears the old review label, because it described an earlier commit.
 
 ## Declining a finding
 
