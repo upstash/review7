@@ -128,6 +128,7 @@ jobs:
           HEAD: ${{ needs.gate.outputs.head }}
           FULL: ${{ needs.gate.outputs.full }}
           BEFORE: ${{ github.event.before }}
+          PRIVATE: ${{ github.event.repository.private }}
         run: |
           # Compute equivalence from Git, including intermediate pushes that never got a check. A PR commit
           # is equivalent to its parent only when it has no patch and all other parents are from the base.
@@ -151,8 +152,41 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/pr"
           cd "$RUNNER_TEMP/pr"
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" --paginate --slurp | jq 'add // []' > reviews.json
-          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --paginate --slurp | jq 'add // []' > comments.json
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" --paginate --slurp | jq 'add // []' > all-reviews.json
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --paginate --slurp | jq 'add // []' > all-comments.json
+          # A person can't close a critical or high finding by resolving its thread, so keep it open until a review finds it fixed.
+          # The dollar signs below belong to GraphQL.
+          # shellcheck disable=SC2016
+          gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY#*/}" -F pr="$PR" -f query='
+            query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
+              reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved resolvedBy { login } path line comments(first: 30) { nodes { fullDatabaseId author { login __typename } body } } } } } } }' --paginate \
+            --jq '.data.repository.pullRequest.reviewThreads.nodes[] | .comments.nodes[0] as $first
+              | ([$first.body // "" | match(env.SEVERITY; "i").captures[0].string | ascii_downcase] | first) as $level
+              | ($first.author.login == "github-actions" and ($level == "critical" or $level == "high") and (.resolvedBy.login // "" | IN("github-actions", "github-actions[bot]") | not)) as $kept
+              | {id: ($first.fullDatabaseId | tonumber), resolved: (.isResolved and ($kept | not)), path, line, comments: [.comments.nodes[] | {user: .author.login, type: .author.__typename, body}]}' > threads.jsonl
+          # People who can push. Only they can decline a finding. A failed lookup counts as an outsider.
+          jq -r '.[] | select(.user.type == "User") | .user.login' all-reviews.json all-comments.json > people.txt
+          jq -r '.comments[] | select(.type == "User") | .user' threads.jsonl >> people.txt
+          sort -u people.txt | while read -r user; do
+            case "$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$user/permission" --jq .permission 2>/dev/null || true)" in
+              admin | write) echo "$user" ;;
+            esac
+          done | jq -Rnc '[inputs]' > maintainers.json
+          # Anyone can comment on a public repo. There, keep only bots and people who can push, so an outsider can't
+          # instruct the reviewer or approve.
+          if [ "$PRIVATE" = true ]; then
+            trusted='def trusted(type; login): true;'
+          else
+            trusted="def trusted(type; login): type == \"Bot\" or IN(login; $(cat maintainers.json)[]);"
+          fi
+          for f in reviews comments; do
+            jq "$trusted map(select(trusted(.user.type; .user.login)))" "all-$f.json" > "$f.json"
+          done
+          # Team replies in an outsider's thread stay as discussion. Without an ID, the thread is not a finding to fix.
+          jq -c "$trusted"' def ok: trusted(.type; .user);
+            (if .comments[0] | ok then . else .id = null end) | .comments |= map(select(ok) | del(.type)) | select(.comments != [])' threads.jsonl > review-threads.jsonl
+          # The reviewer can read this folder.
+          rm -f all-reviews.json all-comments.json threads.jsonl people.txt
           # A dismissal supersedes the earlier decision. Comments do not. Across reviewers, prefer the
           # newest approved revision in git, not the last submitted review (which can target an older commit).
           jq -r '[.[] | select(.user.type == "User" and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))]
@@ -185,30 +219,14 @@ jobs:
             jq -r '.[] | select((.body != "" or .state != "COMMENTED") and (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login) (review ID \(.id), \(.state) at \(.commit_id))\n\(.body)"' reviews.json
             [ -z "$approved" ] || printf '\nLast active human approval: %s. Read since-approval.diff for subsequent changes.\n' "$approved"
           } > pr.md
-          # A person can't close a critical or high finding by resolving its thread, so keep it open until a review finds it fixed.
-          # The dollar signs below belong to GraphQL.
-          # shellcheck disable=SC2016
-          gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY#*/}" -F pr="$PR" -f query='
-            query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
-              reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved resolvedBy { login } path line comments(first: 30) { nodes { fullDatabaseId author { login } body } } } } } } }' --paginate \
-            --jq '.data.repository.pullRequest.reviewThreads.nodes[] | .comments.nodes[0] as $first
-              | ([$first.body // "" | match(env.SEVERITY; "i").captures[0].string | ascii_downcase] | first) as $level
-              | ($first.author.login == "github-actions" and ($level == "critical" or $level == "high") and (.resolvedBy.login // "" | IN("github-actions", "github-actions[bot]") | not)) as $kept
-              | {id: ($first.fullDatabaseId | tonumber), resolved: (.isResolved and ($kept | not)), path, line, comments: [.comments.nodes[] | {user: .author.login, body}]}' > review-threads.jsonl
-          # Only the PR author and people with write access can decline a finding.
-          author=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .user.login)
-          { jq -r '.comments[1:][].user // empty' review-threads.jsonl; jq -r '.[] | select(.user.type == "User") | .user.login' comments.json; } | sort -u |
-            while read -r user; do
-              if [ "$user" = "$author" ] || gh api "repos/$GITHUB_REPOSITORY/collaborators/$user/permission" --jq .permission 2>/dev/null | grep -qxE 'admin|write'; then echo "$user"; fi
-            done | jq -Rnc '[inputs]' > deciders.json
           # Count previous findings by ID, never by model-estimated totals that might include the new ones. Other
           # reviewers' comments are only context.
-          jq -cs '[.[] | select((.resolved | not) and .comments[0].user == "github-actions" and (.comments[0].body // "" | test(env.SEVERITY; "i")))]' review-threads.jsonl > open.json
+          jq -cs '[.[] | select(.id and (.resolved | not) and .comments[0].user == "github-actions" and (.comments[0].body // "" | test(env.SEVERITY; "i")))]' review-threads.jsonl > open.json
           jq -c '[.[] | select(.user.login == "github-actions[bot]" and (.body // "" | test(env.SEVERITY; "i") and (endswith(env.CLOSED) | not))) | .id]' reviews.json > outside.json
           echo "prior=$(jq -cs '(.[0] | map(.id)) + .[1]' open.json outside.json)" >> "$GITHUB_OUTPUT"
           # A finding outside the diff has no thread, so it's declined in a PR comment.
-          echo "declinable=$(jq -cs '.[2] as $deciders | [.[0][] | select(any(.comments[1:][]; .user | IN($deciders[]))) | .id]
-            + if any(.[3][]; .user.login | IN($deciders[])) then .[1] else [] end' open.json outside.json deciders.json comments.json)" >> "$GITHUB_OUTPUT"
+          echo "declinable=$(jq -cs '.[2] as $maintainers | [.[0][] | select(any(.comments[1:][]; .user | IN($maintainers[]))) | .id]
+            + if any(.[3][]; .user.login | IN($maintainers[])) then .[1] else [] end' open.json outside.json maintainers.json comments.json)" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" -H "Accept: application/vnd.github.diff" > pr.diff ||
             { echo "The diff is too large to fetch. Changed files:"; gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'; } > pr.diff
           # Bind each result to the latest history rewrite, not to mutable thread resolutions. A push
@@ -358,7 +376,7 @@ jobs:
             ${{ steps.scope.outputs.focus }}
 
             Report only concrete new bugs you confirmed from the code, related repos, tests or a local run. Never ask questions. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed, except a fixed bug reintroduced at this head: report it as a new finding. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Severity: critical is data loss, a security hole or an outage; high is a wrong result on the main path; medium is a wrong result on input real users hit; low is a rare edge case. `title` is one short sentence naming the problem, `body` explains what breaks and how to reproduce it in short Markdown paragraphs, and `fix` says how to fix it.
-            In `fixed`, list the numeric IDs of unresolved `github-actions` threads (or review IDs for findings outside the diff) fixed at this head. For earlier findings that still need action, list those IDs in `open_bugs`. If someone listed in `deciders.json` (same folder) replied that they won't fix a finding, or that it's intended or out of scope, list its ID in `declined` instead. A reply that only claims a fix doesn't count: check the code. A finding their reply proves wrong belongs in `fixed`. Put each ID in one list at most, use empty lists if none, and never include new findings.
+            In `fixed`, list the numeric IDs of unresolved `github-actions` threads (or review IDs for findings outside the diff) fixed at this head. For earlier findings that still need action, list those IDs in `open_bugs`. If someone listed in `maintainers.json` (same folder) replied that they won't fix a finding, or that it's intended or out of scope, list its ID in `declined` instead. A reply that only claims a fix doesn't count: check the code. A finding their reply proves wrong belongs in `fixed`. Put each ID in one list at most, use empty lists if none, and never include new findings.
 
             Separately: even with no bugs, does this change still need a human look, because it touches something critical or makes a call the author shouldn't make alone? Set `needs_human` and give the reason in one sentence.
             Estimate `minutes` for a maintainer to read the relevant diff and check the findings. Allow 1–3 minutes for a small fix, 5–10 for a focused feature, and more only for broad changes. Exclude setup, CI and manual testing.

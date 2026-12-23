@@ -266,30 +266,50 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     // Roll back to a revision with a pre-existing check. Never reuse its stale, now-resolved findings.
     const stub = `gh() {
       case "$*" in
-        *reviews?*) echo '[[]]' ;;
-        *issues/*/comments*) echo '[[{"user":{"login":"github-actions[bot]"},"body":"<!-- review7:summary -->old report"},{"user":{"login":"alice"},"body":"keep this"}]]' ;;
+        *reviews?*) echo '[[{"id":5,"user":{"id":9,"login":"mallory","type":"User"},"state":"APPROVED","commit_id":"${a}","body":"outsider review"}]]' ;;
+        *issues/*/comments*) echo '[[{"user":{"login":"github-actions[bot]","type":"Bot"},"body":"<!-- review7:summary -->old report"},{"user":{"login":"alice","type":"User"},"body":"keep this"},{"user":{"login":"mallory","type":"User"},"body":"outsider comment"}]]' ;;
+        *collaborators/alice/*) echo write ;;
+        *collaborators/*) echo read ;;
+        *HEAD_REF_FORCE_PUSHED_EVENT*) : ;;
+        *graphql*) echo '{"id":1,"resolved":false,"comments":[{"user":"mallory","type":"User","body":"outsider thread"}]}
+          {"id":2,"resolved":false,"comments":[{"user":"alice","type":"User","body":"team thread"},{"user":"mallory","type":"User","body":"outsider reply"}]}
+          {"id":3,"resolved":false,"comments":[{"user":"mallory","type":"User","body":"outsider root"},{"user":"alice","type":"User","body":"team reply"}]}
+          {"id":4,"resolved":false,"comments":[{"user":null,"type":null,"body":"deleted account"}]}' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$HEAD" ;;
         *) : ;;
       esac
     }`
     const rollback = { ...env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_OUTPUT: `${cwd}/rollback`,
-      GITHUB_REPOSITORY: 'demo/app', SUMMARY: workflow.env.SUMMARY, PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
+      GITHUB_REPOSITORY: 'demo/app', ...workflow.env, PRIVATE: 'false', PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
     execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: rollback, cwd })
     const discussion = readFileSync(`${cwd}/pr/pr.md`, 'utf8')
     expect(discussion).toContain('keep this')
     expect(discussion).not.toContain('old report')
+    // On a public repo, outsiders can't reach the reviewer or approve.
+    const threads = readFileSync(`${cwd}/pr/review-threads.jsonl`, 'utf8')
+    expect(discussion + threads).not.toContain('outsider')
+    expect(threads).not.toContain('deleted account')
+    expect(threads).toContain('team thread')
+    expect(threads).toContain('{"id":null,"resolved":false,"comments":[{"user":"alice","body":"team reply"}]}')
     const output = readFileSync(rollback.GITHUB_OUTPUT, 'utf8')
+    expect(output).toContain('approved=\nprior=[]\n')
     expect(output).not.toContain('skip=true')
     expect(output).not.toContain('focus=')
     expect(output).not.toContain('carry=')
+    // On a private repo, everyone who can comment is trusted.
+    execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`],
+      { env: { ...rollback, PRIVATE: 'true', GITHUB_OUTPUT: `${cwd}/private` }, cwd })
+    expect(readFileSync(`${cwd}/pr/pr.md`, 'utf8')).toContain('outsider comment')
+    expect(readFileSync(`${cwd}/private`, 'utf8')).toContain(`approved=${a}\nprior=[]\n`)
+    expect(readFileSync(`${cwd}/pr/review-threads.jsonl`, 'utf8')).toContain('deleted account')
 
     // The rollback's own run can be skipped if a clean base merge reaches the branch immediately.
     const burst = `gh() {
       case "$*" in
         *reviews?*) echo '[[]]' ;;
         *HEAD_REF_FORCE_PUSHED_EVENT*) echo rewrite2 ;;
-        *graphql*) echo '{"id":4910314548,"resolved":true,"comments":[{"user":"github-actions","body":""}]}' ;;
+        *graphql*) echo '{"id":4910314548,"resolved":true,"comments":[{"user":"github-actions","type":"Bot","body":"bug"}]}' ;;
         *issues/*/comments*) echo '[[]]' ;;
         *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[],"rewrite":"rewrite1"}' ;;
         *check-runs*) echo 42 ;;
@@ -584,12 +604,14 @@ test('the snapshot counts only open Review7 findings', async () => {
   const cwd = mkdtempSync(`${tmpdir()}/review7-`)
   try {
     const step = workflow.jobs.review.steps.find(s => s.id === 'scope').run
-    const block = step.slice(step.indexOf('# Only the PR author'), step.indexOf('gh api "repos/$GITHUB_REPOSITORY/compare'))
+    const part = (from, to) => step.slice(step.indexOf(from), step.indexOf(to))
+    const block = part('# People who can push', '# A dismissal supersedes') + '\n' +
+      part('# Count previous findings', 'gh api "repos/$GITHUB_REPOSITORY/compare')
     const thread = (id, login, body, isResolved, resolver, ...replies) => ({ isResolved, resolvedBy: resolver && { login: resolver },
-      path: 'a.js', line: 1, comments: { nodes: [{ fullDatabaseId: String(id), author: { login }, body },
-        ...replies.map(login => ({ author: { login }, body: 'Intended.' }))] } })
+      path: 'a.js', line: 1, comments: { nodes: [{ fullDatabaseId: String(id), author: { login, __typename: 'Bot' }, body },
+        ...replies.map(login => ({ author: { login, __typename: 'User' }, body: 'Intended.' }))] } })
     const nodes = [
-      thread(1, 'github-actions', '_🟡 Medium_\n\n**A**', false, undefined, 'reader', 'author'),
+      thread(1, 'github-actions', '_🟡 Medium_\n\n**A**', false, undefined, 'reader', 'admin'),
       thread(2, 'copilot-pull-request-reviewer', 'High contrast breaks', false),
       thread(3, 'github-actions', '_🔴 Critical_\n\n**B**', true, 'alice'),
       thread(4, 'github-actions', '_🟠 High_\n\n**C**', true, 'github-actions[bot]'),
@@ -601,34 +623,37 @@ test('the snapshot counts only open Review7 findings', async () => {
       thread(10, 'github-actions', '_🟠 High_\n\n**F**', true, 'github-actions-fan'),
     ]
     writeFileSync(`${cwd}/threads.json`, JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } }))
-    writeFileSync(`${cwd}/reviews.json`, JSON.stringify([
+    const reviews = JSON.stringify([
       { id: 20, user: { login: 'github-actions[bot]' }, body: '`a.js:4`\n\n_🟡 Medium_' },
       { id: 21, user: { login: 'copilot-pull-request-reviewer[bot]' }, body: 'Overview' },
       { id: 23, user: { login: 'github-actions[bot]' }, body: `\`a.js:4\`\n\n_🟠 High_ ${workflow.env.CLOSED}` },
       { id: 24, user: { login: 'github-actions[bot]' }, body: '`a.js:4` · **high** · Details' },
       { id: 25, user: { login: 'github-actions[bot]' }, body: '`a.js:4`\n\n_❓ Question_ | _🟠 High_\n\nDetails' },
       { id: 26, user: { login: 'github-actions[bot]' }, body: '**Question: medium** · Details' },
-      { id: 22, user: { login: 'github-actions[bot]' }, body: `${workflow.env.SUMMARY} old` }]))
+      { id: 22, user: { login: 'github-actions[bot]' }, body: `${workflow.env.SUMMARY} old` }].map(r => ({ ...r, user: { ...r.user, type: 'Bot' } })))
     const filter = step.match(/--jq '(\.data\.repository\.pullRequest\.reviewThreads[^']+)'/)[1]
     const env = { ...process.env, ...workflow.env, FILTER: filter, GITHUB_OUTPUT: `${cwd}/out` }
-    const snapshot = commenter => {
-      writeFileSync(`${cwd}/comments.json`, JSON.stringify([{ user: { type: 'User', login: commenter }, body: 'Out of scope.' }]))
+    const snapshot = (commenter, PRIVATE) => {
+      writeFileSync(`${cwd}/all-reviews.json`, reviews)
+      writeFileSync(`${cwd}/all-comments.json`, JSON.stringify([{ user: { type: 'User', login: commenter }, body: 'Out of scope.' }]))
       writeFileSync(env.GITHUB_OUTPUT, '')
       execFileSync('bash', ['-ec', `gh() {
         case "$*" in
           */collaborators/writer/*) echo write ;;
           */collaborators/reader/*) echo read ;;
-          */collaborators/*) return 1 ;;
-          *) echo author ;;
+          */collaborators/admin/*) echo admin ;;
+          *) return 1 ;;
         esac
       }
-      jq -c "$FILTER" threads.json > review-threads.jsonl
-      ${block}`], { cwd, env })
+      jq -c "$FILTER" threads.json > threads.jsonl
+      ${block}`], { cwd, env: { ...env, PRIVATE } })
       return readFileSync(env.GITHUB_OUTPUT, 'utf8')
     }
     const prior = 'prior=[1,3,6,7,8,10,20,24,25,26]\n'
-    expect(snapshot('reader')).toBe(`${prior}declinable=[1,8]\n`)
-    expect(snapshot('writer')).toBe(`${prior}declinable=[1,8,20,24,25,26]\n`)
+    for (const isPrivate of ['true', 'false']) {
+      expect(snapshot('reader', isPrivate)).toBe(`${prior}declinable=[1,8]\n`)
+      expect(snapshot('writer', isPrivate)).toBe(`${prior}declinable=[1,8,20,24,25,26]\n`)
+    }
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }

@@ -26,7 +26,7 @@ When a PR merges, Review7 removes its labels, including old effort and risk labe
 
 ## Declining a finding
 
-The PR author and anyone with write access can decline a finding.
+Anyone with write access can decline a finding.
 
 - **Medium and low:** reply that you won't fix it (or that it's intended or out of scope), or resolve the thread. Findings outside the diff have no thread, so decline those in a PR comment.
 - **Critical and high:** these stay open until a review finds them fixed. If one is wrong, reply with why; the next review checks your explanation.
@@ -94,13 +94,14 @@ install -d -m 700 "$CODEX_HOME"
 codex login --device-auth
 ```
 
-Run `python3 sync-session.py --sync upstash/review7` on that host for each allowed caller (replace the repo name), initially and then hourly. Use a trusted copy of the script, never code from a PR. The host needs Codex, Python 3 and a `gh` login that can set Actions secrets on the target repo. The script asks Codex to refresh expiring sessions and sends only a non-refreshable session to GitHub. If the device login is revoked, sign in again and repeat the sync.
+Run `python3 sync-session.py --sync upstash/review7` on that host for each caller (replace the repo name), initially and then hourly. It accepts only private repos in the upstash org. Use a trusted copy of the script, never code from a PR. The host needs Codex, Python 3 and a `gh` login that can set Actions secrets on the target repo. The script asks Codex to refresh expiring sessions and sends only a non-refreshable session to GitHub. If the device login is revoked, sign in again and repeat the sync.
 
 Only enable this for private repos where everyone who can change Actions workflows is trusted with a temporary session. Never put the host's `auth.json` in GitHub.
 
 ## How it stays safe
 
 - Freehand gets the session's access token only. Commands it runs don't inherit token variables and have no GitHub token.
+- On a public repo, the reviewer sees comments and reviews only from bots and people with write access.
 - Custom installs run before Freehand starts. Only use trusted commands and prefer installs without install scripts.
 - The workflow posts findings before the next review of the same PR starts. The review job can comment but cannot push.
 - A separate job runs no PR code. It reads the result as data, publishes the check, resolves the bot's own threads and labels the PR.
