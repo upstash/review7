@@ -38,8 +38,11 @@ env:
   REVIEW7_LABELS: '^effort: [1-5]$|^risk: (minimal|low|moderate|high|critical)$|^review: (light|normal|deep|clear|needs human|needs fixes)$'
   # Identifies the editable PR comment and summaries in older review bodies.
   SUMMARY: '<!-- review7:summary -->'
-  # Reads the severity a finding opens with. Findings outside the diff have their location first.
-  SEVERITY: '^(?:`[^\n]+`\s+)?[\W_]*(critical|high|medium|low)(?:[\W_]|$)'
+  # The exact headers Review7 has opened findings with, and their severity. Findings outside the diff have their location
+  # first. Other workflows post as github-actions too, so a comment without such a header isn't ours.
+  SEVERITY: '^(?:`[^\n]+`\s+)?(?:_🐛 Bug_ \| )?(?:_(?:🔴|🟠|🟡|🔵) |\*\*)(critical|high|medium|low)(?:_|:|\*\* ·)'
+  # Findings outside the diff have no thread to resolve. This marks their review as closed.
+  CLOSED: '<!-- review7:closed -->'
 
 jobs:
   # Decides whether and how to review. A PR gets a full review when it opens, leaves draft or is reopened, and when
@@ -190,12 +193,12 @@ jobs:
               reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved resolvedBy { login } path line comments(first: 30) { nodes { fullDatabaseId author { login } body } } } } } } }' --paginate \
             --jq '.data.repository.pullRequest.reviewThreads.nodes[] | .comments.nodes[0] as $first
               | ([$first.body // "" | match(env.SEVERITY; "i").captures[0].string | ascii_downcase] | first) as $level
-              | ($first.author.login == "github-actions" and ($level == "critical" or $level == "high") and (.resolvedBy.login // "" | startswith("github-actions") | not)) as $kept
+              | ($first.author.login == "github-actions" and ($level == "critical" or $level == "high") and (.resolvedBy.login // "" | IN("github-actions", "github-actions[bot]") | not)) as $kept
               | {id: ($first.fullDatabaseId | tonumber), resolved: (.isResolved and ($kept | not)), path, line, comments: [.comments.nodes[] | {user: .author.login, body}]}' > review-threads.jsonl
           # Count previous findings by ID, never by model-estimated totals that might include the new ones. Other
           # reviewers' comments are only context.
-          jq -cs '[.[] | select((.resolved | not) and .comments[0].user == "github-actions") | .id]' review-threads.jsonl > open.json
-          echo "prior=$(jq -c --slurpfile threads open.json '$threads[0] + [.[] | select(.user.login == "github-actions[bot]" and .body != "" and (.body // "" | startswith(env.SUMMARY) | not)) | .id]' reviews.json)" >> "$GITHUB_OUTPUT"
+          jq -cs '[.[] | select((.resolved | not) and .comments[0].user == "github-actions" and (.comments[0].body // "" | test(env.SEVERITY; "i"))) | .id]' review-threads.jsonl > open.json
+          echo "prior=$(jq -c --slurpfile threads open.json '$threads[0] + [.[] | select(.user.login == "github-actions[bot]" and (.body // "" | test(env.SEVERITY; "i") and (contains(env.CLOSED) | not))) | .id]' reviews.json)" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" -H "Accept: application/vnd.github.diff" > pr.diff ||
             { echo "The diff is too large to fetch. Changed files:"; gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'; } > pr.diff
           # Bind each result to the latest history rewrite, not to mutable thread resolutions. A push
@@ -345,7 +348,7 @@ jobs:
             ${{ steps.scope.outputs.focus }}
 
             Report only concrete new bugs you confirmed from the code, related repos, tests or a local run. Never ask questions. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed, except a fixed bug reintroduced at this head: report it as a new finding. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Severity: critical is data loss, a security hole or an outage; high is a wrong result on the main path; medium is a wrong result on input real users hit; low is a rare edge case. `title` is one short sentence naming the problem, `body` explains what breaks and how to reproduce it in short Markdown paragraphs, and `fix` says how to fix it.
-            In `fixed`, list the numeric IDs of unresolved `github-actions` threads fixed at this head. For earlier findings that still need action, list their numeric unresolved thread IDs (or review IDs for findings outside the diff) in `open_bugs`. If the PR author or a maintainer replied that they won't fix a finding, or that it's intended or out of scope, list its ID in `declined` instead. A reply that only claims a fix doesn't count: check the code. A finding their reply proves wrong belongs in `fixed`. Put each ID in one list at most, use empty lists if none, and never include new findings.
+            In `fixed`, list the numeric IDs of unresolved `github-actions` threads (or review IDs for findings outside the diff) fixed at this head. For earlier findings that still need action, list those IDs in `open_bugs`. If the PR author or a maintainer replied that they won't fix a finding, or that it's intended or out of scope, list its ID in `declined` instead. A reply that only claims a fix doesn't count: check the code. A finding their reply proves wrong belongs in `fixed`. Put each ID in one list at most, use empty lists if none, and never include new findings.
 
             Separately: even with no bugs, does this change still need a human look, because it touches something critical or makes a call the author shouldn't make alone? Set `needs_human` and give the reason in one sentence.
             Estimate `minutes` for a maintainer to read the relevant diff and check the findings. Allow 1–3 minutes for a small fix, 5–10 for a focused feature, and more only for broad changes. Exclude setup, CI and manual testing.
@@ -425,16 +428,18 @@ jobs:
             for (const id of rating.fixed) remaining.delete(id)
             rating.open_bugs = rating.open_bugs.filter(id => remaining.delete(id))
             rating.declined = rating.declined.filter(id => remaining.delete(id))
+            rating.unlisted = [...remaining]
             rating.approved = process.env.APPROVED
             rating.rewrite = process.env.REWRITE
             if (process.env.UNVERIFIED === 'true') rating.needs_human = true
             const badges = { critical: '🔴 Critical', high: '🟠 High', medium: '🟡 Medium', low: '🔵 Low' }
             const items = findings.map(({ path, line, severity, title, body, fix }) => {
               title = title?.trim().replace(/\s+/g, ' ')
+              if (!Object.hasOwn(badges, severity)) severity = 'medium'
               fix = fix?.trim()
               // A multi-line fix may open with a list or code block, which needs its own paragraph.
               return { path, line, ids: rating.open_bugs,
-                body: [`_${Object.hasOwn(badges, severity) ? badges[severity] : severity}_`,
+                body: [`_${badges[severity]}_`,
                   title && `**${title}**`, body.trim(), fix && (fix.includes('\n') ? `**Fix:**\n\n${fix}` : `**Fix:** ${fix}`)]
                   .filter(Boolean).join('\n\n') }
             })
@@ -536,11 +541,12 @@ jobs:
             const sources = new Map()
             const resolved = new Set()
             const threads = new Map()
-            const severity = id => sources.get(id)?.body.match(new RegExp(process.env.SEVERITY, 'i'))?.[1].toLowerCase()
+            const severity = id => sources.get(id)?.body?.match(new RegExp(process.env.SEVERITY, 'i'))?.[1].toLowerCase()
             const serious = id => ['critical', 'high'].includes(severity(id))
-            const ours = login => /^github-actions(\[bot\])?$/.test(login || '')
-            const { fixed = [], declined = [] } = result
-            if (fixed.length || declined.length || state.bugs.length) {
+            const bot = login => ['github-actions', 'github-actions[bot]'].includes(login)
+            const ours = id => bot(sources.get(id)?.login) && !!severity(id)
+            const { fixed = [], declined = [], unlisted = [] } = result
+            if (fixed.length || declined.length || unlisted.length || state.bugs.length) {
               const query = `query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
                 repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
                   reviewThreads(first:100, after:$cursor) { pageInfo { hasNextPage endCursor }
@@ -559,7 +565,7 @@ jobs:
                   sources.set(id, { body: first.body, url: first.url, login: first.author?.login })
                   threads.set(id, thread)
                   // Only a review closes critical and high findings, not a person resolving the thread.
-                  if (thread.isResolved && (!serious(id) || ours(thread.resolvedBy?.login))) resolved.add(id)
+                  if (thread.isResolved && (!serious(id) || bot(thread.resolvedBy?.login))) resolved.add(id)
                 }
                 cursor = pageInfo.hasNextPage && pageInfo.endCursor
               } while (cursor)
@@ -570,24 +576,33 @@ jobs:
             for (const r of await github.paginate(pulls.listReviews, { ...pr, per_page: 100 })) {
               // A finding outside the diff has a review ID instead of an inline comment ID.
               if (r.body && r.html_url && !sources.has(r.id)) sources.set(r.id, { body: r.body, url: r.html_url, login: r.user?.login })
+              if (r.body?.includes(process.env.CLOSED)) resolved.add(r.id)
               if (r.user?.type === 'User' && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) decisions.set(r.user.id, r)
             }
 
-            const resolve = async id => {
+            const close = async id => {
+              if (!ours(id) || resolved.has(id)) return false
               const thread = threads.get(id)
-              if (!thread || thread.isResolved || !ours(sources.get(id).login)) return false
-              await github.graphql('mutation($id:ID!) { resolveReviewThread(input:{threadId:$id}) { thread { id } } }', { id: thread.id })
+              if (!thread) {
+                await pulls.updateReview({ ...pr, review_id: id, body: `${sources.get(id).body}\n\n_Closed by a later review._ ${process.env.CLOSED}` })
+              } else {
+                // Take over a thread a person resolved, so the next review knows this one was confirmed.
+                const reopen = thread.isResolved ? 'unresolveReviewThread(input:{threadId:$id}) { thread { id } } ' : ''
+                await github.graphql(`mutation($id:ID!) { ${reopen}resolveReviewThread(input:{threadId:$id}) { thread { id } } }`, { id: thread.id })
+              }
+              resolved.add(id)
               return true
             }
-            for (const id of fixed) if (await resolve(id)) state.fixed++
+            for (const id of new Set(fixed)) if (await close(id)) state.fixed++
             for (const id of declined) {
-              // People can decline medium and low findings. Anything else, or with no readable severity, stays open.
-              if (!['medium', 'low'].includes(severity(id))) { state.bugs.push(id); continue }
-              await resolve(id)
-              state.declined++
+              // People can only decline medium and low findings.
+              if (serious(id)) state.bugs.push(id)
+              else if (await close(id)) state.declined++
             }
+            // The reviewer can't drop a serious finding by leaving it out.
+            state.bugs = [...new Set([...state.bugs, ...unlisted.filter(serious)])]
             // Older checks may still track other reviewers' comments.
-            const open = state.bugs.filter(id => !resolved.has(id) && (!sources.has(id) || ours(sources.get(id).login)))
+            const open = state.bugs.filter(id => !resolved.has(id) && (!sources.has(id) || ours(id)))
             const optional = open.filter(id => severity(id) === 'low').length
             const bugs = open.length - optional
 
