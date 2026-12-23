@@ -263,7 +263,9 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
         *collaborators/*) echo read ;;
         *HEAD_REF_FORCE_PUSHED_EVENT*) : ;;
         *graphql*) echo '{"id":1,"resolved":false,"comments":[{"user":"mallory","type":"User","body":"outsider thread"}]}
-          {"id":2,"resolved":false,"comments":[{"user":"alice","type":"User","body":"team thread"},{"user":"mallory","type":"User","body":"outsider reply"}]}' ;;
+          {"id":2,"resolved":false,"comments":[{"user":"alice","type":"User","body":"team thread"},{"user":"mallory","type":"User","body":"outsider reply"}]}
+          {"id":3,"resolved":false,"comments":[{"user":"mallory","type":"User","body":"outsider root"},{"user":"alice","type":"User","body":"team reply"}]}
+          {"id":4,"resolved":false,"comments":[{"user":null,"type":null,"body":"deleted account"}]}' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$HEAD" ;;
         *) : ;;
@@ -278,7 +280,9 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     // On a public repo, outsiders can't reach the reviewer or approve.
     const threads = readFileSync(`${cwd}/pr/review-threads.jsonl`, 'utf8')
     expect(discussion + threads).not.toContain('outsider')
+    expect(threads).not.toContain('deleted account')
     expect(threads).toContain('team thread')
+    expect(threads).toContain('{"id":null,"resolved":false,"comments":[{"user":"alice","body":"team reply"}]}')
     const output = readFileSync(rollback.GITHUB_OUTPUT, 'utf8')
     expect(output).toContain('approved=\nprior=[2]\n')
     expect(output).not.toContain('skip=true')
@@ -288,7 +292,8 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`],
       { env: { ...rollback, PRIVATE: 'true', GITHUB_OUTPUT: `${cwd}/private` }, cwd })
     expect(readFileSync(`${cwd}/pr/pr.md`, 'utf8')).toContain('outsider comment')
-    expect(readFileSync(`${cwd}/private`, 'utf8')).toContain(`approved=${a}\nprior=[1,2,5]\n`)
+    expect(readFileSync(`${cwd}/private`, 'utf8')).toContain(`approved=${a}\nprior=[1,2,3,4,5]\n`)
+    expect(readFileSync(`${cwd}/pr/review-threads.jsonl`, 'utf8')).toContain('deleted account')
 
     // The rollback's own run can be skipped if a clean base merge reaches the branch immediately.
     const burst = `gh() {
