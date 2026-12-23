@@ -12,7 +12,7 @@ function fixture() {
   const labels = new Set(['other', 'effort: 4', 'risk: high', 'review: light'])
   const equivalents = {}
   const reviews = [], checks = [], resolved = [], comments = [], fallbacks = [], bulk = [], summaries = []
-  const edits = []
+  const edits = [], resolvers = {}, authors = {}
   const url = 'https://github.com/demo/app/pull/7'
   const pr = { head: { sha: 'a' }, state: 'open' }
   const github = {
@@ -27,7 +27,7 @@ function fixture() {
         createReview(f) {
           if (!f.comments) {
             const id = 2 + fallbacks.length
-            fallbacks.push({ ...f, id, html_url: `${url}#pullrequestreview-${id}` })
+            fallbacks.push({ ...f, id, user: { type: 'Bot', login: 'github-actions[bot]' }, html_url: `${url}#pullrequestreview-${id}` })
             return { data: { id } }
           }
           expect(f.body).toBeUndefined()
@@ -36,6 +36,7 @@ function fixture() {
           bulk.push(posted)
           return { data: { id: 100 + bulk.length } }
         },
+        updateReview: ({ review_id, body }) => { fallbacks.find(f => f.id === review_id).body = body },
         listCommentsForReview: ({ review_id }) => [...bulk[review_id - 101]].reverse(),
       },
       issues: {
@@ -62,29 +63,36 @@ function fixture() {
     },
     paginate: (fn, args) => fn(args),
     graphql(query, { id }) {
-      if (id) return resolved.push(id)
+      if (id) {
+        const known = resolved.includes(id)
+        expect(query.includes('unresolveReviewThread')).toBe(known)
+        resolvers[id.slice(6)] = 'github-actions[bot]'
+        return known || resolved.push(id)
+      }
       const nodes = Array.from({ length: Math.max(2, comments.length) }, (_, i) => {
         const fullDatabaseId = String(4910314548 + i)
-        const first = { fullDatabaseId, author: { login: i === 1 && !comments[i] ? 'alice' : 'github-actions' },
+        const first = { fullDatabaseId, author: { login: authors[i] || (i === 1 && !comments[i] ? 'alice' : 'github-actions') },
           body: comments[i]?.body || '_🟡 Medium_\n\n**Prior issue**', url: `${url}#discussion_r${fullDatabaseId}` }
-        return { id: `thread${i}`, isResolved: resolved.includes(`thread${i}`), comments: { nodes: [first] } }
+        return { id: `thread${i}`, isResolved: resolved.includes(`thread${i}`),
+          resolvedBy: { login: resolvers[i] || 'github-actions' }, comments: { nodes: [first] } }
       })
       return { repository: { pullRequest: { reviewThreads: { nodes, pageInfo: {} } } } }
     },
   }
   const core = { summary: { addRaw: () => ({ write() {} }) } }
-  async function run(input, head = pr.head.sha, approved = '') {
+  async function run(input, head = pr.head.sha, approved = '', declinable) {
     const env = { ...workflow.env, HEAD: head, APPROVED: approved, PRIOR: JSON.stringify([4910314548, 2, 3, ...comments.map((_, i) => 4910314548 + i)]), EQUIVALENTS: JSON.stringify(equivalents) }
+    env.DECLINABLE = declinable ? JSON.stringify(declinable) : env.PRIOR
     if (input?.check) env.OUT = JSON.stringify(input)
     else if (input) {
-      env.OUT = JSON.stringify({ findings: [], open_bugs: [], needs_human: false,
+      env.OUT = JSON.stringify({ findings: [], open_bugs: [], declined: [], needs_human: false,
         minutes: 8, reason: 'Reason.', fixed: [], ...input })
       env.OUT = JSON.stringify(await publish(github, context, { env }))
     }
     await record(github, context, { env }, core)
     return checks.at(-1)
   }
-  return { github, context, labels, edits, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk, summaries }
+  return { github, context, labels, edits, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk, summaries, resolvers, authors }
 }
 
 const approval = { user: { type: 'User', id: 2 }, state: 'APPROVED', commit_id: 'a' }
@@ -114,7 +122,8 @@ test('bugs override human judgment and approval', async () => {
   expect(check.output.summary).not.toContain('Focus')
   expect((await run()).conclusion).toBe('neutral')
   expect([...labels]).toEqual(['other', 'review: needs fixes'])
-  expect((await run({})).conclusion).toBe('success')
+  expect((await run({})).conclusion).toBe('neutral')
+  expect((await run({ fixed: [4910314548] })).conclusion).toBe('success')
 })
 
 test('post-approval fixes keep approval, expanded scope needs a new review', async () => {
@@ -272,7 +281,7 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
       esac
     }`
     const rollback = { ...env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_OUTPUT: `${cwd}/rollback`,
-      GITHUB_REPOSITORY: 'demo/app', SUMMARY: workflow.env.SUMMARY, PRIVATE: 'false', PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
+      GITHUB_REPOSITORY: 'demo/app', ...workflow.env, PRIVATE: 'false', PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
     execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: rollback, cwd })
     const discussion = readFileSync(`${cwd}/pr/pr.md`, 'utf8')
     expect(discussion).toContain('keep this')
@@ -284,7 +293,7 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     expect(threads).toContain('team thread')
     expect(threads).toContain('{"id":null,"resolved":false,"comments":[{"user":"alice","body":"team reply"}]}')
     const output = readFileSync(rollback.GITHUB_OUTPUT, 'utf8')
-    expect(output).toContain('approved=\nprior=[2]\n')
+    expect(output).toContain('approved=\nprior=[]\n')
     expect(output).not.toContain('skip=true')
     expect(output).not.toContain('focus=')
     expect(output).not.toContain('carry=')
@@ -292,7 +301,7 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`],
       { env: { ...rollback, PRIVATE: 'true', GITHUB_OUTPUT: `${cwd}/private` }, cwd })
     expect(readFileSync(`${cwd}/pr/pr.md`, 'utf8')).toContain('outsider comment')
-    expect(readFileSync(`${cwd}/private`, 'utf8')).toContain(`approved=${a}\nprior=[1,2,3,4,5]\n`)
+    expect(readFileSync(`${cwd}/private`, 'utf8')).toContain(`approved=${a}\nprior=[]\n`)
     expect(readFileSync(`${cwd}/pr/review-threads.jsonl`, 'utf8')).toContain('deleted account')
 
     // The rollback's own run can be skipped if a clean base merge reaches the branch immediately.
@@ -301,6 +310,7 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
         *reviews?*) echo '[[]]' ;;
         *HEAD_REF_FORCE_PUSHED_EVENT*) echo rewrite2 ;;
         *graphql*) echo '{"id":4910314548,"resolved":true,"comments":[{"user":"github-actions","type":"Bot","body":"bug"}]}' ;;
+        *issues/*/comments*) echo '[[]]' ;;
         *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[],"rewrite":"rewrite1"}' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$BEFORE" ;;
@@ -491,6 +501,171 @@ test('questions tracked by an older review count as issues to fix', async () => 
   const check = await run()
   expect(check.output.title).toBe('Fixes needed')
   expect(JSON.parse(check.external_id.slice('review7:7:'.length))).toEqual({ bugs: [4910314548], human: false, approved: '' })
+})
+
+const finding = (severity, line = 3) => ({ severity, path: 'a.js', line, title: `${severity} ${line}`, body: 'Details.' })
+const first = 4910314548
+
+test('low findings are listed as optional and never ask for fixes', async () => {
+  const { run, labels, summaries } = fixture()
+  const check = await run({ findings: [finding('low'), finding('low', 404)] })
+  expect(check.conclusion).toBe('success')
+  expect(check.output.title).toBe('Routine change')
+  expect(check.output.summary).toContain('**Findings:** 2 optional low findings')
+  expect([...labels]).toEqual(['other', 'review: clear'])
+  expect(summaries[0].body).toContain('2 remaining (2 optional)')
+  expect(summaries[0].body).toContain('🔵 [low 3]')
+  const mixed = await run({ findings: [finding('medium', 9)], open_bugs: [first] })
+  expect(mixed.output.summary).toContain('1 issue to fix, 1 optional low finding')
+  expect([...labels]).toEqual(['other', 'review: needs fixes'])
+})
+
+test('low findings still leave a human review request in place', async () => {
+  const { run } = fixture()
+  expect((await run({ findings: [finding('low')], needs_human: true })).output.title).toBe('Human review required')
+})
+
+test('declined medium and low findings close, critical and high stay open', async () => {
+  const { run, pr, resolved, summaries, labels } = fixture()
+  await run({ findings: ['medium', 'low', 'high', 'critical'].map((s, i) => finding(s, i + 1)) })
+  pr.head.sha = 'b'
+  const ids = [0, 1, 2, 3].map(i => first + i)
+  const check = await run({ declined: ids })
+  expect(resolved).toEqual(['thread0', 'thread1'])
+  expect(check.output.summary).toContain('**Findings:** 2 issues to fix  \n')
+  expect(summaries[0].body).toContain('0 fixed · 0 new · 2 declined · 2 remaining')
+  expect([...labels]).toEqual(['other', 'review: needs fixes'])
+  // Leaving a serious finding out doesn't close it, only a confirmed fix does.
+  expect((await run({})).output.summary).toContain('2 issues to fix')
+  await run({ fixed: [ids[2], ids[3]] })
+  expect([...labels]).toEqual(['other', 'review: clear'])
+})
+
+test('a declined finding outside the diff closes too, unknown or repeated IDs do not count', async () => {
+  const { run, summaries } = fixture()
+  await run({ findings: [finding('medium', 404)] })
+  const check = await run({ declined: [2, 2, 999] })
+  expect(check.conclusion).toBe('success')
+  expect(summaries[0].body).toContain('1 declined · 0 remaining')
+})
+
+test('reopening a declined finding makes it count again', async () => {
+  const { run, resolved } = fixture()
+  await run({ findings: [finding('medium')] })
+  expect((await run({ declined: [first] })).conclusion).toBe('success')
+  expect((await run()).conclusion).toBe('success')
+  resolved.pop()
+  expect((await run()).output.title).toBe('Fixes needed')
+})
+
+test('a decline without a reply from someone allowed to stays open', async () => {
+  const { run, resolved } = fixture()
+  await run({ findings: [finding('medium', 1), finding('medium', 2)] })
+  const check = await run({ declined: [first, first + 1] }, 'a', '', [first])
+  expect(resolved).toEqual(['thread0'])
+  expect(check.output.summary).toContain('1 issue to fix')
+})
+
+test('quoting the closed marker in a finding does not close it', async () => {
+  const { run } = fixture()
+  const check = await run({ findings: [{ ...finding('high', 404), body: 'Details.', fix: 'Drop <!-- review7:closed -->' }] })
+  expect(check.output.title).toBe('Fixes needed')
+})
+
+test('a fixed finding outside the diff stays closed', async () => {
+  const { run, fallbacks, summaries } = fixture()
+  await run({ findings: [finding('high', 404)] })
+  expect((await run({})).conclusion).toBe('neutral')
+  expect((await run({ fixed: [2] })).conclusion).toBe('success')
+  expect(summaries[0].body).toContain('1 fixed · 0 new · 0 remaining')
+  expect(fallbacks[0].body).toContain(workflow.env.CLOSED)
+  expect((await run({})).conclusion).toBe('success')
+})
+
+test('a person resolving a thread closes medium findings but not high ones', async () => {
+  const { run, resolved, resolvers, summaries } = fixture()
+  await run({ findings: [finding('medium'), finding('high', 9)] })
+  resolved.push('thread0', 'thread1')
+  Object.assign(resolvers, { 0: 'alice', 1: 'alice' })
+  const check = await run()
+  expect(check.output.summary).toContain('**Findings:** 1 issue to fix')
+  // Once a review confirms the fix, Review7 takes over the resolution.
+  const fixed = await run({ fixed: [first + 1] })
+  expect(fixed.conclusion).toBe('success')
+  expect(summaries[0].body).toContain('1 fixed')
+  expect(resolvers[1]).toBe('github-actions[bot]')
+  expect((await run({})).conclusion).toBe('success')
+})
+
+test("other reviewers' threads carried by an older check stop counting", async () => {
+  const { run, checks, authors, summaries } = fixture()
+  authors[0] = 'copilot-pull-request-reviewer'
+  checks.push({ head_sha: 'a', id: 1, app: { slug: 'github-actions' }, output: { summary: 'old\n**Estimated review:** 5 min' },
+    external_id: 'review7:7:' + JSON.stringify({ bugs: [first], human: false, approved: '' }) })
+  expect((await run()).conclusion).toBe('success')
+  expect(summaries[0].body).toContain('0 remaining')
+})
+
+test('the snapshot counts only open Review7 findings', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { execFileSync } = await import('node:child_process')
+  const cwd = mkdtempSync(`${tmpdir()}/review7-`)
+  try {
+    const step = workflow.jobs.review.steps.find(s => s.id === 'scope').run
+    const part = (from, to) => step.slice(step.indexOf(from), step.indexOf(to))
+    const block = part('# People who can push', '# A dismissal supersedes') + '\n' +
+      part('# Count previous findings', 'gh api "repos/$GITHUB_REPOSITORY/compare')
+    const thread = (id, login, body, isResolved, resolver, ...replies) => ({ isResolved, resolvedBy: resolver && { login: resolver },
+      path: 'a.js', line: 1, comments: { nodes: [{ fullDatabaseId: String(id), author: { login, __typename: 'Bot' }, body },
+        ...replies.map(login => ({ author: { login, __typename: 'User' }, body: 'Intended.' }))] } })
+    const nodes = [
+      thread(1, 'github-actions', '_🟡 Medium_\n\n**A**', false, undefined, 'reader', 'admin'),
+      thread(2, 'copilot-pull-request-reviewer', 'High contrast breaks', false),
+      thread(3, 'github-actions', '_🔴 Critical_\n\n**B**', true, 'alice'),
+      thread(4, 'github-actions', '_🟠 High_\n\n**C**', true, 'github-actions[bot]'),
+      thread(5, 'github-actions', '_🟡 Medium_\n\n**D**', true, 'alice'),
+      thread(6, 'github-actions', '**high** · older format', true, 'alice'),
+      thread(7, 'github-actions', '_🐛 Bug_ | _🔵 Low_\n\n**E**', false, undefined, 'reader'),
+      thread(8, 'github-actions', '**Low:** older format', false, undefined, 'writer'),
+      thread(9, 'github-actions', '**Medium** from another workflow', false),
+      thread(10, 'github-actions', '_🟠 High_\n\n**F**', true, 'github-actions-fan'),
+    ]
+    writeFileSync(`${cwd}/threads.json`, JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } }))
+    const reviews = JSON.stringify([
+      { id: 20, user: { login: 'github-actions[bot]' }, body: '`a.js:4`\n\n_🟡 Medium_' },
+      { id: 21, user: { login: 'copilot-pull-request-reviewer[bot]' }, body: 'Overview' },
+      { id: 23, user: { login: 'github-actions[bot]' }, body: `\`a.js:4\`\n\n_🟠 High_ ${workflow.env.CLOSED}` },
+      { id: 24, user: { login: 'github-actions[bot]' }, body: '`a.js:4` · **high** · Details' },
+      { id: 25, user: { login: 'github-actions[bot]' }, body: '`a.js:4`\n\n_❓ Question_ | _🟠 High_\n\nDetails' },
+      { id: 26, user: { login: 'github-actions[bot]' }, body: '**Question: medium** · Details' },
+      { id: 22, user: { login: 'github-actions[bot]' }, body: `${workflow.env.SUMMARY} old` }].map(r => ({ ...r, user: { ...r.user, type: 'Bot' } })))
+    const filter = step.match(/--jq '(\.data\.repository\.pullRequest\.reviewThreads[^']+)'/)[1]
+    const env = { ...process.env, ...workflow.env, FILTER: filter, GITHUB_OUTPUT: `${cwd}/out` }
+    const snapshot = (commenter, PRIVATE) => {
+      writeFileSync(`${cwd}/all-reviews.json`, reviews)
+      writeFileSync(`${cwd}/all-comments.json`, JSON.stringify([{ user: { type: 'User', login: commenter }, body: 'Out of scope.' }]))
+      writeFileSync(env.GITHUB_OUTPUT, '')
+      execFileSync('bash', ['-ec', `gh() {
+        case "$*" in
+          */collaborators/writer/*) echo write ;;
+          */collaborators/reader/*) echo read ;;
+          */collaborators/admin/*) echo admin ;;
+          *) return 1 ;;
+        esac
+      }
+      jq -c "$FILTER" threads.json > threads.jsonl
+      ${block}`], { cwd, env: { ...env, PRIVATE } })
+      return readFileSync(env.GITHUB_OUTPUT, 'utf8')
+    }
+    const prior = 'prior=[1,3,6,7,8,10,20,24,25,26]\n'
+    for (const isPrivate of ['true', 'false']) {
+      expect(snapshot('reader', isPrivate)).toBe(`${prior}declinable=[1,8]\n`)
+      expect(snapshot('writer', isPrivate)).toBe(`${prior}declinable=[1,8,20,24,25,26]\n`)
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
 })
 
 test('merge cleanup runs in the same queue as label updates and removes only Review7 labels', async () => {
