@@ -532,7 +532,7 @@ test('declined medium and low findings close, critical and high stay open', asyn
   const ids = [0, 1, 2, 3].map(i => first + i)
   const check = await run({ declined: ids })
   expect(resolved).toEqual(['thread0', 'thread1'])
-  expect(JSON.parse(check.external_id.replace('review7:7:', '')).bugs).toEqual([ids[2], ids[3]])
+  expect(check.output.summary).toContain('**Findings:** 2 issues to fix  \n')
   expect(summaries[0].body).toContain('0 fixed · 0 new · 2 declined · 2 remaining')
   expect([...labels]).toEqual(['other', 'review: needs fixes'])
   // Leaving a serious finding out doesn't close it, only a confirmed fix does.
@@ -549,6 +549,15 @@ test('a declined finding outside the diff closes too, unknown or repeated IDs do
   expect(summaries[0].body).toContain('1 declined · 0 remaining')
 })
 
+test('reopening a declined finding makes it count again', async () => {
+  const { run, resolved } = fixture()
+  await run({ findings: [finding('medium')] })
+  expect((await run({ declined: [first] })).conclusion).toBe('success')
+  expect((await run()).conclusion).toBe('success')
+  resolved.pop()
+  expect((await run()).output.title).toBe('Fixes needed')
+})
+
 test('a decline without a reply from someone allowed to stays open', async () => {
   const { run, resolved } = fixture()
   await run({ findings: [finding('medium', 1), finding('medium', 2)] })
@@ -559,7 +568,7 @@ test('a decline without a reply from someone allowed to stays open', async () =>
 
 test('quoting the closed marker in a finding does not close it', async () => {
   const { run } = fixture()
-  const check = await run({ findings: [{ ...finding('high', 404), body: `Uses ${workflow.env.CLOSED} here.` }] })
+  const check = await run({ findings: [{ ...finding('high', 404), body: 'Details.', fix: 'Drop <!-- review7:closed -->' }] })
   expect(check.output.title).toBe('Fixes needed')
 })
 

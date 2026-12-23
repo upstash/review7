@@ -42,7 +42,7 @@ env:
   # first. Other workflows post as github-actions too, so a comment without such a header isn't ours.
   SEVERITY: '^(?:`[^\n]+`(?:\s+| · ))?(?:_(?:🐛 Bug|❓ Question)_ \| )?(?:_(?:🔴|🟠|🟡|🔵) |\*\*(?:Question: )?)(critical|high|medium|low)(?:_|:|\*\* ·)'
   # Findings outside the diff have no thread to resolve. Their review is closed when it ends with this.
-  CLOSED: '<!-- review7:closed -->'
+  CLOSED: '_Closed by a later review._ <!-- review7:closed -->'
 
 jobs:
   # Decides whether and how to review. A PR gets a full review when it opens, leaves draft or is reopened, and when
@@ -617,7 +617,7 @@ jobs:
               if (!ours(id) || resolved.has(id)) return false
               const thread = threads.get(id)
               if (!thread) {
-                await pulls.updateReview({ ...pr, review_id: id, body: `${sources.get(id).body}\n\n_Closed by a later review._ ${process.env.CLOSED}` })
+                await pulls.updateReview({ ...pr, review_id: id, body: `${sources.get(id).body}\n\n${process.env.CLOSED}` })
               } else {
                 // Take over a thread a person resolved, so the next review knows this one was confirmed.
                 const reopen = thread.isResolved ? 'unresolveReviewThread(input:{threadId:$id}) { thread { id } } ' : ''
@@ -629,8 +629,9 @@ jobs:
             for (const id of new Set(fixed)) if (await close(id)) state.fixed++
             for (const id of declined) {
               // People can only decline medium and low findings.
-              if (serious(id)) state.bugs.push(id)
-              else if (await close(id)) state.declined++
+              if (!serious(id) && await close(id)) state.declined++
+              // Closed ones stay tracked, so reopening the thread makes them count again.
+              state.bugs.push(id)
             }
             // The reviewer can't drop a serious finding by leaving it out.
             state.bugs = [...new Set([...state.bugs, ...unlisted.filter(serious)])]
