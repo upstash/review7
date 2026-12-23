@@ -123,6 +123,7 @@ jobs:
           HEAD: ${{ needs.gate.outputs.head }}
           FULL: ${{ needs.gate.outputs.full }}
           BEFORE: ${{ github.event.before }}
+          PRIVATE: ${{ github.event.repository.private }}
         run: |
           # Compute equivalence from Git, including intermediate pushes that never got a check. A PR commit
           # is equivalent to its parent only when it has no patch and all other parents are from the base.
@@ -146,7 +147,36 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/pr"
           cd "$RUNNER_TEMP/pr"
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" --paginate --slurp | jq 'add // []' > reviews.json
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" --paginate --slurp | jq 'add // []' > all-reviews.json
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --paginate --slurp | jq 'add // []' > all-comments.json
+          # The dollar signs below belong to GraphQL.
+          # shellcheck disable=SC2016
+          gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY#*/}" -F pr="$PR" -f query='
+            query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
+              reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved path line comments(first: 30) { nodes { fullDatabaseId author { login __typename } body } } } } } } }' --paginate \
+            --jq '.data.repository.pullRequest.reviewThreads.nodes[] | {id: (.comments.nodes[0].fullDatabaseId | tonumber), resolved: .isResolved, path, line, comments: [.comments.nodes[] | {user: .author.login, type: .author.__typename, body}]}' > threads.jsonl
+          # Anyone can comment on a public repo. There, keep only bots and people who can push, so an outsider can't
+          # instruct the reviewer or approve. A failed lookup counts as an outsider.
+          if [ "$PRIVATE" = true ]; then
+            trusted='def trusted(type; login): true;'
+          else
+            jq -r '.[] | select(.user.type == "User") | .user.login' all-reviews.json all-comments.json > people.txt
+            jq -r '.comments[] | select(.type == "User") | .user' threads.jsonl >> people.txt
+            sort -u people.txt | while read -r user; do
+              case "$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$user/permission" --jq .permission 2>/dev/null || true)" in
+                admin | write) echo "$user" ;;
+              esac
+            done | jq -Rn '[inputs]' > trusted.json
+            trusted="def trusted(type; login): type == \"Bot\" or IN(login; $(jq -c . trusted.json)[]);"
+          fi
+          for f in reviews comments; do
+            jq "$trusted map(select(trusted(.user.type; .user.login)))" "all-$f.json" > "$f.json"
+          done
+          # Team replies in an outsider's thread stay as discussion. Without an ID, the thread is not a finding to fix.
+          jq -c "$trusted"' def ok: trusted(.type; .user);
+            (if .comments[0] | ok then . else .id = null end) | .comments |= map(select(ok) | del(.type)) | select(.comments != [])' threads.jsonl > review-threads.jsonl
+          # The reviewer can read this folder.
+          rm -f all-reviews.json all-comments.json threads.jsonl people.txt trusted.json
           # A dismissal supersedes the earlier decision. Comments do not. Across reviewers, prefer the
           # newest approved revision in git, not the last submitted review (which can target an older commit).
           jq -r '[.[] | select(.user.type == "User" and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))]
@@ -175,19 +205,12 @@ jobs:
           {{.body}}
           '
             printf '\n## Comments\n'
-            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate |
-              jq -r '.[] | select(.user.login != "github-actions[bot]" or (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login)\n\(.body)"'
+            jq -r '.[] | select(.user.login != "github-actions[bot]" or (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login)\n\(.body)"' comments.json
             jq -r '.[] | select((.body != "" or .state != "COMMENTED") and (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login) (review ID \(.id), \(.state) at \(.commit_id))\n\(.body)"' reviews.json
             [ -z "$approved" ] || printf '\nLast active human approval: %s. Read since-approval.diff for subsequent changes.\n' "$approved"
           } > pr.md
-          # The dollar signs below belong to GraphQL.
-          # shellcheck disable=SC2016
-          gh api graphql -F owner="${GITHUB_REPOSITORY%/*}" -F name="${GITHUB_REPOSITORY#*/}" -F pr="$PR" -f query='
-            query($owner: String!, $name: String!, $pr: Int!, $endCursor: String) { repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
-              reviewThreads(first: 100, after: $endCursor) { pageInfo { hasNextPage endCursor } nodes { isResolved path line comments(first: 30) { nodes { fullDatabaseId author { login } body } } } } } } }' --paginate \
-            --jq '.data.repository.pullRequest.reviewThreads.nodes[] | {id: (.comments.nodes[0].fullDatabaseId | tonumber), resolved: .isResolved, path, line, comments: [.comments.nodes[] | {user: .author.login, body}]}' > review-threads.jsonl
           # Count previous findings by ID, never by model-estimated totals that might include the new ones.
-          jq -cs '[.[] | select(.resolved | not) | .id]' review-threads.jsonl > open.json
+          jq -cs '[.[] | select(.id and (.resolved | not)) | .id]' review-threads.jsonl > open.json
           echo "prior=$(jq -c --slurpfile threads open.json '$threads[0] + [.[] | select(.body != "" and (.body // "" | startswith(env.SUMMARY) | not)) | .id]' reviews.json)" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" -H "Accept: application/vnd.github.diff" > pr.diff ||
             { echo "The diff is too large to fetch. Changed files:"; gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'; } > pr.diff
