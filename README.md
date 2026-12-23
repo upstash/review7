@@ -26,7 +26,9 @@ When a PR merges, Review7 removes its labels, including old effort and risk labe
 
 ## Declining a finding
 
-- **Medium and low:** reply that you won't fix it (or that it's intended or out of scope), or resolve the thread.
+The PR author and anyone with write access can decline a finding.
+
+- **Medium and low:** reply that you won't fix it (or that it's intended or out of scope), or resolve the thread. Findings outside the diff have no thread, so decline those in a PR comment.
 - **Critical and high:** these stay open until a review finds them fixed. If one is wrong, reply with why; the next review checks your explanation.
 
 Replying or resolving doesn't start a run. Replies are read by the next review, so push or add the `review7` label. Resolved threads also stop counting on the next approval, change request or dismissal.

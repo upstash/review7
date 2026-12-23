@@ -40,8 +40,8 @@ env:
   SUMMARY: '<!-- review7:summary -->'
   # The exact headers Review7 has opened findings with, and their severity. Findings outside the diff have their location
   # first. Other workflows post as github-actions too, so a comment without such a header isn't ours.
-  SEVERITY: '^(?:`[^\n]+`\s+)?(?:_🐛 Bug_ \| )?(?:_(?:🔴|🟠|🟡|🔵) |\*\*)(critical|high|medium|low)(?:_|:|\*\* ·)'
-  # Findings outside the diff have no thread to resolve. This marks their review as closed.
+  SEVERITY: '^(?:`[^\n]+`(?:\s+| · ))?(?:_(?:🐛 Bug|❓ Question)_ \| )?(?:_(?:🔴|🟠|🟡|🔵) |\*\*(?:Question: )?)(critical|high|medium|low)(?:_|:|\*\* ·)'
+  # Findings outside the diff have no thread to resolve. Their review is closed when it ends with this.
   CLOSED: '<!-- review7:closed -->'
 
 jobs:
@@ -152,6 +152,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pr"
           cd "$RUNNER_TEMP/pr"
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews?per_page=100" --paginate --slurp | jq 'add // []' > reviews.json
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" --paginate --slurp | jq 'add // []' > comments.json
           # A dismissal supersedes the earlier decision. Comments do not. Across reviewers, prefer the
           # newest approved revision in git, not the last submitted review (which can target an older commit).
           jq -r '[.[] | select(.user.type == "User" and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))]
@@ -180,8 +181,7 @@ jobs:
           {{.body}}
           '
             printf '\n## Comments\n'
-            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate |
-              jq -r '.[] | select(.user.login != "github-actions[bot]" or (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login)\n\(.body)"'
+            jq -r '.[] | select(.user.login != "github-actions[bot]" or (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login)\n\(.body)"' comments.json
             jq -r '.[] | select((.body != "" or .state != "COMMENTED") and (.body // "" | startswith(env.SUMMARY) | not)) | "\n### \(.user.login) (review ID \(.id), \(.state) at \(.commit_id))\n\(.body)"' reviews.json
             [ -z "$approved" ] || printf '\nLast active human approval: %s. Read since-approval.diff for subsequent changes.\n' "$approved"
           } > pr.md
@@ -195,10 +195,20 @@ jobs:
               | ([$first.body // "" | match(env.SEVERITY; "i").captures[0].string | ascii_downcase] | first) as $level
               | ($first.author.login == "github-actions" and ($level == "critical" or $level == "high") and (.resolvedBy.login // "" | IN("github-actions", "github-actions[bot]") | not)) as $kept
               | {id: ($first.fullDatabaseId | tonumber), resolved: (.isResolved and ($kept | not)), path, line, comments: [.comments.nodes[] | {user: .author.login, body}]}' > review-threads.jsonl
+          # Only the PR author and people with write access can decline a finding.
+          author=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq .user.login)
+          { jq -r '.comments[1:][].user // empty' review-threads.jsonl; jq -r '.[] | select(.user.type == "User") | .user.login' comments.json; } | sort -u |
+            while read -r user; do
+              if [ "$user" = "$author" ] || gh api "repos/$GITHUB_REPOSITORY/collaborators/$user/permission" --jq .permission 2>/dev/null | grep -qxE 'admin|write'; then echo "$user"; fi
+            done | jq -Rnc '[inputs]' > deciders.json
           # Count previous findings by ID, never by model-estimated totals that might include the new ones. Other
           # reviewers' comments are only context.
-          jq -cs '[.[] | select((.resolved | not) and .comments[0].user == "github-actions" and (.comments[0].body // "" | test(env.SEVERITY; "i"))) | .id]' review-threads.jsonl > open.json
-          echo "prior=$(jq -c --slurpfile threads open.json '$threads[0] + [.[] | select(.user.login == "github-actions[bot]" and (.body // "" | test(env.SEVERITY; "i") and (contains(env.CLOSED) | not))) | .id]' reviews.json)" >> "$GITHUB_OUTPUT"
+          jq -cs '[.[] | select((.resolved | not) and .comments[0].user == "github-actions" and (.comments[0].body // "" | test(env.SEVERITY; "i")))]' review-threads.jsonl > open.json
+          jq -c '[.[] | select(.user.login == "github-actions[bot]" and (.body // "" | test(env.SEVERITY; "i") and (endswith(env.CLOSED) | not))) | .id]' reviews.json > outside.json
+          echo "prior=$(jq -cs '(.[0] | map(.id)) + .[1]' open.json outside.json)" >> "$GITHUB_OUTPUT"
+          # A finding outside the diff has no thread, so it's declined in a PR comment.
+          echo "declinable=$(jq -cs '.[2] as $deciders | [.[0][] | select(any(.comments[1:][]; .user | IN($deciders[]))) | .id]
+            + if any(.[3][]; .user.login | IN($deciders[])) then .[1] else [] end' open.json outside.json deciders.json comments.json)" >> "$GITHUB_OUTPUT"
           gh api "repos/$GITHUB_REPOSITORY/compare/$BASE...$HEAD" -H "Accept: application/vnd.github.diff" > pr.diff ||
             { echo "The diff is too large to fetch. Changed files:"; gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[].filename'; } > pr.diff
           # Bind each result to the latest history rewrite, not to mutable thread resolutions. A push
@@ -348,7 +358,7 @@ jobs:
             ${{ steps.scope.outputs.focus }}
 
             Report only concrete new bugs you confirmed from the code, related repos, tests or a local run. Never ask questions. Group instances of one cause. Skip nits, pre-existing issues and anything already raised or closed, except a fixed bug reintroduced at this head: report it as a new finding. Use a repo-relative path and the closest RIGHT-side line in a diff hunk. Severity: critical is data loss, a security hole or an outage; high is a wrong result on the main path; medium is a wrong result on input real users hit; low is a rare edge case. `title` is one short sentence naming the problem, `body` explains what breaks and how to reproduce it in short Markdown paragraphs, and `fix` says how to fix it.
-            In `fixed`, list the numeric IDs of unresolved `github-actions` threads (or review IDs for findings outside the diff) fixed at this head. For earlier findings that still need action, list those IDs in `open_bugs`. If the PR author or a maintainer replied that they won't fix a finding, or that it's intended or out of scope, list its ID in `declined` instead. A reply that only claims a fix doesn't count: check the code. A finding their reply proves wrong belongs in `fixed`. Put each ID in one list at most, use empty lists if none, and never include new findings.
+            In `fixed`, list the numeric IDs of unresolved `github-actions` threads (or review IDs for findings outside the diff) fixed at this head. For earlier findings that still need action, list those IDs in `open_bugs`. If someone listed in `deciders.json` (same folder) replied that they won't fix a finding, or that it's intended or out of scope, list its ID in `declined` instead. A reply that only claims a fix doesn't count: check the code. A finding their reply proves wrong belongs in `fixed`. Put each ID in one list at most, use empty lists if none, and never include new findings.
 
             Separately: even with no bugs, does this change still need a human look, because it touches something critical or makes a call the author shouldn't make alone? Set `needs_human` and give the reason in one sentence.
             Estimate `minutes` for a maintainer to read the relevant diff and check the findings. Allow 1–3 minutes for a small fix, 5–10 for a focused feature, and more only for broad changes. Exclude setup, CI and manual testing.
@@ -416,6 +426,7 @@ jobs:
         env:
           OUT: ${{ steps.review.outputs.final-message }}
           PRIOR: ${{ steps.scope.outputs.prior }}
+          DECLINABLE: ${{ steps.scope.outputs.declinable }}
           APPROVED: ${{ steps.scope.outputs.approved }}
           REWRITE: ${{ steps.scope.outputs.rewrite }}
           UNVERIFIED: ${{ steps.scope.outputs.unverified }}
@@ -427,7 +438,11 @@ jobs:
             const remaining = new Set(JSON.parse(process.env.PRIOR))
             for (const id of rating.fixed) remaining.delete(id)
             rating.open_bugs = rating.open_bugs.filter(id => remaining.delete(id))
-            rating.declined = rating.declined.filter(id => remaining.delete(id))
+            // Whoever the reviewer thinks declined a finding, someone allowed to must have replied.
+            const declinable = JSON.parse(process.env.DECLINABLE)
+            const declined = rating.declined.filter(id => remaining.delete(id))
+            rating.declined = declined.filter(id => declinable.includes(id))
+            rating.open_bugs.push(...declined.filter(id => !declinable.includes(id)))
             rating.unlisted = [...remaining]
             rating.approved = process.env.APPROVED
             rating.rewrite = process.env.REWRITE
@@ -576,7 +591,7 @@ jobs:
             for (const r of await github.paginate(pulls.listReviews, { ...pr, per_page: 100 })) {
               // A finding outside the diff has a review ID instead of an inline comment ID.
               if (r.body && r.html_url && !sources.has(r.id)) sources.set(r.id, { body: r.body, url: r.html_url, login: r.user?.login })
-              if (r.body?.includes(process.env.CLOSED)) resolved.add(r.id)
+              if (r.body?.trimEnd().endsWith(process.env.CLOSED)) resolved.add(r.id)
               if (r.user?.type === 'User' && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state)) decisions.set(r.user.id, r)
             }
 

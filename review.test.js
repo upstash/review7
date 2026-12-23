@@ -80,8 +80,9 @@ function fixture() {
     },
   }
   const core = { summary: { addRaw: () => ({ write() {} }) } }
-  async function run(input, head = pr.head.sha, approved = '') {
+  async function run(input, head = pr.head.sha, approved = '', declinable) {
     const env = { ...workflow.env, HEAD: head, APPROVED: approved, PRIOR: JSON.stringify([4910314548, 2, 3, ...comments.map((_, i) => 4910314548 + i)]), EQUIVALENTS: JSON.stringify(equivalents) }
+    env.DECLINABLE = declinable ? JSON.stringify(declinable) : env.PRIOR
     if (input?.check) env.OUT = JSON.stringify(input)
     else if (input) {
       env.OUT = JSON.stringify({ findings: [], open_bugs: [], declined: [], needs_human: false,
@@ -266,7 +267,7 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     const stub = `gh() {
       case "$*" in
         *reviews?*) echo '[[]]' ;;
-        *issues/*/comments*) echo '[{"user":{"login":"github-actions[bot]"},"body":"<!-- review7:summary -->old report"},{"user":{"login":"alice"},"body":"keep this"}]' ;;
+        *issues/*/comments*) echo '[[{"user":{"login":"github-actions[bot]"},"body":"<!-- review7:summary -->old report"},{"user":{"login":"alice"},"body":"keep this"}]]' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$HEAD" ;;
         *) : ;;
@@ -288,7 +289,8 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
       case "$*" in
         *reviews?*) echo '[[]]' ;;
         *HEAD_REF_FORCE_PUSHED_EVENT*) echo rewrite2 ;;
-        *graphql*) echo '{"id":4910314548,"resolved":true}' ;;
+        *graphql*) echo '{"id":4910314548,"resolved":true,"comments":[{"user":"github-actions","body":""}]}' ;;
+        *issues/*/comments*) echo '[[]]' ;;
         *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[],"rewrite":"rewrite1"}' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$BEFORE" ;;
@@ -527,6 +529,20 @@ test('a declined finding outside the diff closes too, unknown or repeated IDs do
   expect(summaries[0].body).toContain('1 declined · 0 remaining')
 })
 
+test('a decline without a reply from someone allowed to stays open', async () => {
+  const { run, resolved } = fixture()
+  await run({ findings: [finding('medium', 1), finding('medium', 2)] })
+  const check = await run({ declined: [first, first + 1] }, 'a', '', [first])
+  expect(resolved).toEqual(['thread0'])
+  expect(check.output.summary).toContain('1 issue to fix')
+})
+
+test('quoting the closed marker in a finding does not close it', async () => {
+  const { run } = fixture()
+  const check = await run({ findings: [{ ...finding('high', 404), body: `Uses ${workflow.env.CLOSED} here.` }] })
+  expect(check.output.title).toBe('Fixes needed')
+})
+
 test('a fixed finding outside the diff stays closed', async () => {
   const { run, fallbacks, summaries } = fixture()
   await run({ findings: [finding('high', 404)] })
@@ -568,18 +584,19 @@ test('the snapshot counts only open Review7 findings', async () => {
   const cwd = mkdtempSync(`${tmpdir()}/review7-`)
   try {
     const step = workflow.jobs.review.steps.find(s => s.id === 'scope').run
-    const line = start => step.split('\n').find(l => l.trim().startsWith(start))
-    const thread = (id, login, body, isResolved, resolver) => ({ isResolved, resolvedBy: resolver && { login: resolver },
-      path: 'a.js', line: 1, comments: { nodes: [{ fullDatabaseId: String(id), author: { login }, body }] } })
+    const block = step.slice(step.indexOf('# Only the PR author'), step.indexOf('gh api "repos/$GITHUB_REPOSITORY/compare'))
+    const thread = (id, login, body, isResolved, resolver, ...replies) => ({ isResolved, resolvedBy: resolver && { login: resolver },
+      path: 'a.js', line: 1, comments: { nodes: [{ fullDatabaseId: String(id), author: { login }, body },
+        ...replies.map(login => ({ author: { login }, body: 'Intended.' }))] } })
     const nodes = [
-      thread(1, 'github-actions', '_🟡 Medium_\n\n**A**', false),
+      thread(1, 'github-actions', '_🟡 Medium_\n\n**A**', false, undefined, 'reader', 'author'),
       thread(2, 'copilot-pull-request-reviewer', 'High contrast breaks', false),
       thread(3, 'github-actions', '_🔴 Critical_\n\n**B**', true, 'alice'),
       thread(4, 'github-actions', '_🟠 High_\n\n**C**', true, 'github-actions[bot]'),
       thread(5, 'github-actions', '_🟡 Medium_\n\n**D**', true, 'alice'),
       thread(6, 'github-actions', '**high** · older format', true, 'alice'),
-      thread(7, 'github-actions', '_🐛 Bug_ | _🔵 Low_\n\n**E**', false),
-      thread(8, 'github-actions', '**Low:** older format', false),
+      thread(7, 'github-actions', '_🐛 Bug_ | _🔵 Low_\n\n**E**', false, undefined, 'reader'),
+      thread(8, 'github-actions', '**Low:** older format', false, undefined, 'writer'),
       thread(9, 'github-actions', '**Medium** from another workflow', false),
       thread(10, 'github-actions', '_🟠 High_\n\n**F**', true, 'github-actions-fan'),
     ]
@@ -588,13 +605,30 @@ test('the snapshot counts only open Review7 findings', async () => {
       { id: 20, user: { login: 'github-actions[bot]' }, body: '`a.js:4`\n\n_🟡 Medium_' },
       { id: 21, user: { login: 'copilot-pull-request-reviewer[bot]' }, body: 'Overview' },
       { id: 23, user: { login: 'github-actions[bot]' }, body: `\`a.js:4\`\n\n_🟠 High_ ${workflow.env.CLOSED}` },
+      { id: 24, user: { login: 'github-actions[bot]' }, body: '`a.js:4` · **high** · Details' },
+      { id: 25, user: { login: 'github-actions[bot]' }, body: '`a.js:4`\n\n_❓ Question_ | _🟠 High_\n\nDetails' },
+      { id: 26, user: { login: 'github-actions[bot]' }, body: '**Question: medium** · Details' },
       { id: 22, user: { login: 'github-actions[bot]' }, body: `${workflow.env.SUMMARY} old` }]))
     const filter = step.match(/--jq '(\.data\.repository\.pullRequest\.reviewThreads[^']+)'/)[1]
     const env = { ...process.env, ...workflow.env, FILTER: filter, GITHUB_OUTPUT: `${cwd}/out` }
-    execFileSync('bash', ['-ec', `jq -c "$FILTER" threads.json > review-threads.jsonl
-      ${line("jq -cs '[.[] | select((.resolved")}
-      ${line('echo "prior=')}`], { cwd, env })
-    expect(readFileSync(`${cwd}/out`, 'utf8')).toBe('prior=[1,3,6,7,8,10,20]\n')
+    const snapshot = commenter => {
+      writeFileSync(`${cwd}/comments.json`, JSON.stringify([{ user: { type: 'User', login: commenter }, body: 'Out of scope.' }]))
+      writeFileSync(env.GITHUB_OUTPUT, '')
+      execFileSync('bash', ['-ec', `gh() {
+        case "$*" in
+          */collaborators/writer/*) echo write ;;
+          */collaborators/reader/*) echo read ;;
+          */collaborators/*) return 1 ;;
+          *) echo author ;;
+        esac
+      }
+      jq -c "$FILTER" threads.json > review-threads.jsonl
+      ${block}`], { cwd, env })
+      return readFileSync(env.GITHUB_OUTPUT, 'utf8')
+    }
+    const prior = 'prior=[1,3,6,7,8,10,20,24,25,26]\n'
+    expect(snapshot('reader')).toBe(`${prior}declinable=[1,8]\n`)
+    expect(snapshot('writer')).toBe(`${prior}declinable=[1,8,20,24,25,26]\n`)
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
