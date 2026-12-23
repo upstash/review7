@@ -17,5 +17,3 @@ jobs:
       checks: write
     secrets:
       REVIEW7_CODEX_SESSION: ${{ secrets.REVIEW7_CODEX_SESSION }}
-    with:
-      on-request: true
