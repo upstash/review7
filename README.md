@@ -7,22 +7,31 @@ On each PR it:
 - **Reviews the whole PR** when it opens, leaves draft or is reopened, and whenever someone adds the `review7` label (the label comes straight back off).
 - **Re-reviews only the new commits** after each push, looking for bugs they bring in. Merges from the base branch don't count; a push with nothing new reuses the previous check.
 - **Posts bugs as inline comments**, each with a severity (🔴 critical, 🟠 high, 🟡 medium or 🔵 low). The reviewer can read library source and run local checks. It is asked not to repeat earlier threads. If GitHub rejects an inline location, the finding goes in a PR review instead.
-- **Resolves its own comments** once a push fixes them.
+- **Resolves its own comments** once a push fixes them, or once a person declines a medium or low finding (see [Declining a finding](#declining-a-finding)).
 - **Keeps one summary comment per PR** alongside the `Review7` check. It shows how many issues the last review fixed or found, links each outstanding finding even when its diff is outdated, and gives the estimated review time and reason for human review. Only new findings get inline comments.
 
 Each reviewed PR gets one label, in order of precedence:
 
 | Label | What to do |
 |---|---|
-| `review: needs fixes` | Fix outstanding bugs or address a human change request. |
+| `review: needs fixes` | Fix or decline outstanding medium, high or critical findings, or address a human change request. |
 | `review: needs human` | Get another person's judgment or re-review an expanded change. |
-| `review: clear` | No outstanding findings or additional review recommended. |
+| `review: clear` | Nothing left to fix and no additional review recommended. Low findings can still be open: they are optional. |
 
 Fixes and human review have a **neutral** check conclusion. Only clear is green. Review7 is advisory: it never approves, dismisses an approval, merges or overrides branch protection. It skips drafts, bots and forks unless a person explicitly requests a review on a same-repo draft with `review7`.
 
 On pushes, Astra sees both the PR changes since the last bot review and the changes since the last active human approval. Fixes within the approved scope need no repeat approval. A broader change, a new risk or an approval that can no longer be compared calls for another look. Approvals, change requests and dismissals update the summary, check and label without running Astra again.
 
 When a PR merges, Review7 removes its labels, including old effort and risk labels. Other labels stay in place. Existing callers need `closed` in their `pull_request` triggers for cleanup.
+
+## Declining a finding
+
+- **Medium and low:** reply that you won't fix it (or that it's intended or out of scope), or resolve the thread.
+- **Critical and high:** these stay open until a review finds them fixed. If one is wrong, reply with why; the next review checks your explanation.
+
+Replying or resolving doesn't start a run. Replies are read by the next review, so push or add the `review7` label. Resolved threads also stop counting on the next approval, change request or dismissal.
+
+Only Review7's own findings count. Copilot's and other people's comments don't affect the label, apart from a formal change request.
 
 ## Add it to a repo
 
