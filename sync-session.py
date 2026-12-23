@@ -72,7 +72,7 @@ def sync(repo):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--sync', required=True, choices=['upstash/review7', 'upstash/upstash-console-v2'])
+    parser.add_argument('--sync', required=True, choices=['upstash/review7', 'upstash/upstash-console-v2', 'upstash/upstash-mcp-server'])
     args = parser.parse_args()
     signal.alarm(120)
     with (HOME / 'sync.lock').open('a') as lock:
