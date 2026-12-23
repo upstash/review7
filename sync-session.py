@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import time
@@ -52,7 +53,18 @@ def refresh():
             server.terminate()
 
 
+def check_repo(repo):
+    # Anyone can comment on a public repo's PRs, so its reviews must not run on this session.
+    if not re.fullmatch(r'upstash/[\w.-]+', repo):
+        raise SystemExit('Only repos in the upstash org can get the session.')
+    info = json.loads(subprocess.run(['gh', 'api', f'repos/{repo}'], check=True, capture_output=True, text=True).stdout)
+    # GitHub follows renames and transfers, so check where the name leads now.
+    if info['full_name'].lower() != repo.lower() or info['visibility'] != 'private':
+        raise SystemExit(f'{repo} is not a private upstash repo.')
+
+
 def sync(repo):
+    check_repo(repo)
     auth, expiry = load_session()
     if expiry - time.time() < 3 * 3600:
         previous_expiry = expiry
@@ -72,7 +84,7 @@ def sync(repo):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--sync', required=True, choices=['upstash/review7', 'upstash/upstash-console-v2'])
+    parser.add_argument('--sync', required=True, metavar='upstash/REPO')
     args = parser.parse_args()
     signal.alarm(120)
     with (HOME / 'sync.lock').open('a') as lock:
