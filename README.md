@@ -90,6 +90,7 @@ Only enable this for private repos where everyone who can change Actions workflo
 ## How it stays safe
 
 - Freehand gets the session's access token only. Commands it runs don't inherit token variables and have no GitHub token.
+- On a public repo, the reviewer sees comments and reviews only from bots and people with write access.
 - Custom installs run before Freehand starts. Only use trusted commands and prefer installs without install scripts.
 - The workflow posts findings before the next review of the same PR starts. The review job can comment but cannot push.
 - A separate job runs no PR code. It reads the result as data, publishes the check, resolves the bot's own threads and labels the PR.

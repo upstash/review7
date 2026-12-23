@@ -257,30 +257,45 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     // Roll back to a revision with a pre-existing check. Never reuse its stale, now-resolved findings.
     const stub = `gh() {
       case "$*" in
-        *reviews?*) echo '[[]]' ;;
-        *issues/*/comments*) echo '[{"user":{"login":"github-actions[bot]"},"body":"<!-- review7:summary -->old report"},{"user":{"login":"alice"},"body":"keep this"}]' ;;
+        *reviews?*) echo '[[{"id":5,"user":{"id":9,"login":"mallory","type":"User"},"state":"APPROVED","commit_id":"${a}","body":"outsider review"}]]' ;;
+        *issues/*/comments*) echo '[[{"user":{"login":"github-actions[bot]","type":"Bot"},"body":"<!-- review7:summary -->old report"},{"user":{"login":"alice","type":"User"},"body":"keep this"},{"user":{"login":"mallory","type":"User"},"body":"outsider comment"}]]' ;;
+        *collaborators/alice/*) echo write ;;
+        *collaborators/*) echo read ;;
+        *HEAD_REF_FORCE_PUSHED_EVENT*) : ;;
+        *graphql*) echo '{"id":1,"resolved":false,"comments":[{"user":"mallory","type":"User","body":"outsider thread"}]}
+          {"id":2,"resolved":false,"comments":[{"user":"alice","type":"User","body":"team thread"},{"user":"mallory","type":"User","body":"outsider reply"}]}' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$HEAD" ;;
         *) : ;;
       esac
     }`
     const rollback = { ...env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_OUTPUT: `${cwd}/rollback`,
-      GITHUB_REPOSITORY: 'demo/app', SUMMARY: workflow.env.SUMMARY, PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
+      GITHUB_REPOSITORY: 'demo/app', SUMMARY: workflow.env.SUMMARY, PRIVATE: 'false', PR: '7', FULL: 'false', HEAD: a, BEFORE: env.HEAD }
     execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: rollback, cwd })
     const discussion = readFileSync(`${cwd}/pr/pr.md`, 'utf8')
     expect(discussion).toContain('keep this')
     expect(discussion).not.toContain('old report')
+    // On a public repo, outsiders can't reach the reviewer or approve.
+    const threads = readFileSync(`${cwd}/pr/review-threads.jsonl`, 'utf8')
+    expect(discussion + threads).not.toContain('outsider')
+    expect(threads).toContain('team thread')
     const output = readFileSync(rollback.GITHUB_OUTPUT, 'utf8')
+    expect(output).toContain('approved=\nprior=[2]\n')
     expect(output).not.toContain('skip=true')
     expect(output).not.toContain('focus=')
     expect(output).not.toContain('carry=')
+    // On a private repo, everyone who can comment is trusted.
+    execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`],
+      { env: { ...rollback, PRIVATE: 'true', GITHUB_OUTPUT: `${cwd}/private` }, cwd })
+    expect(readFileSync(`${cwd}/pr/pr.md`, 'utf8')).toContain('outsider comment')
+    expect(readFileSync(`${cwd}/private`, 'utf8')).toContain(`approved=${a}\nprior=[1,2,5]\n`)
 
     // The rollback's own run can be skipped if a clean base merge reaches the branch immediately.
     const burst = `gh() {
       case "$*" in
         *reviews?*) echo '[[]]' ;;
         *HEAD_REF_FORCE_PUSHED_EVENT*) echo rewrite2 ;;
-        *graphql*) echo '{"id":4910314548,"resolved":true}' ;;
+        *graphql*) echo '{"id":4910314548,"resolved":true,"comments":[{"user":"github-actions","type":"Bot","body":"bug"}]}' ;;
         *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[],"rewrite":"rewrite1"}' ;;
         *check-runs*) echo 42 ;;
         *commits*) echo "$BEFORE" ;;
