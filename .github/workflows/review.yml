@@ -20,6 +20,10 @@ on:
         description: Node version for the install and the reviewer's checks.
         type: string
         default: "22"
+      on-request:
+        description: Review only when the `review7` label is added, not when a PR opens or gets a push.
+        type: boolean
+        default: false
     secrets:
       # Not required: runs from Dependabot or forks get no secrets, and a missing required secret fails the call before
       # the Plan job can skip them.
@@ -47,6 +51,7 @@ env:
 jobs:
   # Decides whether and how to review. A PR gets a full review when it opens, leaves draft or is reopened, and when
   # someone adds the `review7` label, which is removed again right away. A push gets a re-review of its new commits only.
+  # With `on-request`, only the label starts a review: of the commits since the last one, or the whole PR if there are none.
   gate:
     name: Plan
     if: |
@@ -70,20 +75,28 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
           EVENT_HEAD: ${{ github.event.pull_request.head.sha }}
           SENDER_TYPE: ${{ github.event.sender.type }}
+          ON_REQUEST: ${{ inputs.on-request }}
         run: |
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR")
           head=$(jq -r .head.sha <<<"$pr")
           run=true full=true
           [ "$(jq -r .state <<<"$pr")" = open ] || exit 0
           [ "$ACTION" = labeled ] && { gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/review7" >/dev/null 2>&1 || true; }
-          # Fork PRs never get the secrets. Bot PRs and bot events (dependabot, changesets) are skipped, and so are drafts
-          # unless the label asked for a review. A push that is no longer the head has a newer run.
-          { [ "$(jq -r .head.repo.full_name <<<"$pr")" != "$GITHUB_REPOSITORY" ] || [ "$SENDER_TYPE" = Bot ] || [ "$(jq -r .user.type <<<"$pr")" = Bot ] ||
-            { [ "$(jq -r .draft <<<"$pr")" = true ] && [ "$ACTION" != labeled ]; } || [ "$head" != "$EVENT_HEAD" ]; } && run=false
+          # Fork PRs never get the secrets. Bot PRs and bot events (dependabot, changesets) are skipped, and so are drafts,
+          # unless the label asked for a review; a bot may add it. A push that is no longer the head has a newer run.
+          [ "$(jq -r .head.repo.full_name <<<"$pr")" = "$GITHUB_REPOSITORY" ] || run=false
+          if [ "$ACTION" != labeled ]; then
+            { [ "$SENDER_TYPE" = Bot ] || [ "$(jq -r .user.type <<<"$pr")" = Bot ] || [ "$(jq -r .draft <<<"$pr")" = true ]; } && run=false
+            [ "$ON_REQUEST" = true ] && [ "$GITHUB_EVENT_NAME" = pull_request ] && run=false
+          elif [ "$ON_REQUEST" = true ]; then
+            # Pushes start no run of their own here, so review the head as it is now.
+            full=false EVENT_HEAD=$head
+          fi
+          [ "$head" = "$EVENT_HEAD" ] || run=false
           if [ "$ACTION" = synchronize ]; then
             full=false
             # The Review7 labels describe the reviewed commit. A reviewed push gets new ones from its re-review; a
-            # push that won't be reviewed (draft, bot) loses them. A stale push leaves them to the newer push's run.
+            # push that won't be reviewed (draft, bot, on-request) loses them. A stale push leaves them to the newer push's run.
             if [ "$run" = false ] && [ "$head" = "$EVENT_HEAD" ]; then
               gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels?per_page=100" --jq '.[].name | select(test(env.REVIEW7_LABELS)) | @uri' |
                 while read -r l; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/$l" >/dev/null 2>&1 || true; done
@@ -128,6 +141,7 @@ jobs:
           HEAD: ${{ needs.gate.outputs.head }}
           FULL: ${{ needs.gate.outputs.full }}
           BEFORE: ${{ github.event.before }}
+          ACTION: ${{ github.event.action }}
           PRIVATE: ${{ github.event.repository.private }}
         run: |
           # Compute equivalence from Git, including intermediate pushes that never got a check. A PR commit
@@ -260,10 +274,16 @@ jobs:
             if ! git -C "$GITHUB_WORKSPACE" log -p --remerge-diff --reverse "$HEAD" "^$prev" "^$BASE" > new.diff; then
               prev=""
             elif [ -z "$(git -C "$GITHUB_WORKSPACE" log -p --remerge-diff --format= "$HEAD" "^$prev" "^$BASE")" ]; then
-              # Reuse the complete check, not a truncated status description. Reconcile human decisions below.
-              skip=true
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "carry={\"check\":$check}" >> "$GITHUB_OUTPUT"
+              if [ "$ACTION" = labeled ]; then
+                # Someone asked again without new commits. Review it all.
+                prev=""
+                rm new.diff
+              else
+                # Reuse the complete check, not a truncated status description. Reconcile human decisions below.
+                skip=true
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                echo "carry={\"check\":$check}" >> "$GITHUB_OUTPUT"
+              fi
             fi
           fi
           # The labels describe the last reviewed commit; this review sets new ones.
@@ -686,7 +706,7 @@ jobs:
                 catch (conflict) { if (conflict.status !== 422) throw conflict }
               }
             }
-            await ensure('review7', '5319e7', 'Add to request a full Review7 review')
+            await ensure('review7', '5319e7', 'Add to request a Review7 review')
             await ensure(label, colors[label], 'Review7 recommendation for the current PR head')
             for (const { name } of labels) {
               if (owned.test(name) && name !== label) await issues.removeLabel({ ...issue, name })

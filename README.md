@@ -18,11 +18,15 @@ Each reviewed PR gets one label, in order of precedence:
 | `review: needs human` | Get another person's judgment or re-review an expanded change. |
 | `review: clear` | Nothing left to fix and no additional review recommended. Low findings can still be open: they are optional. |
 
-Fixes and human review have a **neutral** check conclusion. Only clear is green. Review7 is advisory: it never approves, dismisses an approval, merges or overrides branch protection. It skips drafts, bots and forks unless a person explicitly requests a review on a same-repo draft with `review7`.
+Fixes and human review have a **neutral** check conclusion. Only clear is green. Review7 is advisory: it never approves, dismisses an approval, merges or overrides branch protection. It skips drafts and bot PRs unless the `review7` label asks for a review, and always skips forks.
 
 On pushes, Astra sees both the PR changes since the last bot review and the changes since the last active human approval. Fixes within the approved scope need no repeat approval. A broader change, a new risk or an approval that can no longer be compared calls for another look. Approvals, change requests and dismissals update the summary, check and label without running Astra again.
 
 When a PR merges, Review7 removes its labels, including old effort and risk labels. Other labels stay in place. Existing callers need `closed` in their `pull_request` triggers for cleanup.
+
+## Reviewing only on request
+
+With `on-request: true`, opening a PR or pushing to it starts no review. Add the `review7` label to get one, by hand or from a bot such as a GitHub App. It covers the commits since the last review, or the whole PR on the first request and when nothing new was pushed. A push clears the old review label, because it described an earlier commit.
 
 ## Declining a finding
 
@@ -78,6 +82,7 @@ Inputs:
 | `read-repos` | | Repos the reviewer gets read-only copies of, space-separated (`name` in the same org, or `owner/name`). |
 | `install` | from the lockfile | Install command, run after Node and the root lockfile's package manager (if any) are set up. By default bun, pnpm or npm does a frozen install without install scripts; `none` skips it. For other tools (Deno, a lockfile in a subfolder), install them here and add their bin folder to `$GITHUB_PATH`. |
 | `node-version` | `22` | Node version for the install and the reviewer's checks. |
+| `on-request` | `false` | Review only when the `review7` label is added (see [Reviewing only on request](#reviewing-only-on-request)). |
 
 Secrets:
 

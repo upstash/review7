@@ -331,6 +331,14 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
     const changed = { ...control, HEAD: env.HEAD, GITHUB_OUTPUT: `${cwd}/changed` }
     execFileSync('bash', ['-ec', `${manual}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: changed, cwd })
     expect(readFileSync(changed.GITHUB_OUTPUT, 'utf8')).toContain(`focus=This is a re-review after new commits. The last review covered commit ${a}`)
+    // Asking again with the label in on-request mode reviews the whole PR when nothing is new.
+    const again = { ...control, ACTION: 'labeled', BEFORE: '', GITHUB_OUTPUT: `${cwd}/again` }
+    execFileSync('bash', ['-ec', `${manual.replace('$BEFORE', a)}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: again, cwd })
+    expect(readFileSync(again.GITHUB_OUTPUT, 'utf8')).toContain('prior=')
+    expect(readFileSync(again.GITHUB_OUTPUT, 'utf8')).not.toMatch(/skip=true|carry=|focus=/)
+    const fixes = { ...again, HEAD: env.HEAD, GITHUB_OUTPUT: `${cwd}/fixes` }
+    execFileSync('bash', ['-ec', `${manual.replace('$BEFORE', a)}\n${workflow.jobs.review.steps.find(s => s.id === 'scope').run}`], { env: fixes, cwd })
+    expect(readFileSync(fixes.GITHUB_OUTPUT, 'utf8')).toContain(`The last review covered commit ${a}`)
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
@@ -683,5 +691,49 @@ test('merge cleanup runs in the same queue as label updates and removes only Rev
     await remove(github, context, { env: workflow.env })
     await remove(github, context, { env: workflow.env })
     expect([...labels]).toEqual(['other', 'review: design', 'effort: 10'])
+  }
+})
+
+test('the plan reviews every ready PR and push, or only labeled PRs with on-request', async () => {
+  const { mkdtempSync, readFileSync, writeFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { execFileSync } = await import('node:child_process')
+  const cwd = mkdtempSync(`${tmpdir()}/review7-`)
+  const plan = (action, { onRequest = false, sender = 'User', event = 'pull_request', eventHead = 'a', ...pr } = {}) => {
+    const data = { state: 'open', draft: false, user: { type: 'User' }, head: { sha: 'a', repo: { full_name: 'demo/app' } }, base: { sha: 'b' }, ...pr }
+    writeFileSync(`${cwd}/out`, '')
+    writeFileSync(`${cwd}/deleted`, '')
+    const stub = `gh() {
+      case "$*" in
+        *DELETE*) echo "$4" >> deleted ;;
+        *labels?*) echo review%3A%20clear ;;
+        *) echo '${JSON.stringify(data)}' ;;
+      esac
+    }`
+    execFileSync('bash', ['-ec', `${stub}\n${workflow.jobs.gate.steps[0].run}`], { cwd, env: { ...workflow.env, PATH: process.env.PATH,
+      GITHUB_REPOSITORY: 'demo/app', GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: `${cwd}/out`, ACTION: action, PR: '7',
+      EVENT_HEAD: eventHead, SENDER_TYPE: sender, ON_REQUEST: String(onRequest) } })
+    const out = Object.fromEntries(readFileSync(`${cwd}/out`, 'utf8').trim().split('\n').map(l => l.split('=')))
+    return { ...out, cleared: readFileSync(`${cwd}/deleted`, 'utf8').includes('review%3A%20clear') }
+  }
+  const fork = { head: { sha: 'a', repo: { full_name: 'mallory/app' } } }
+  const bot = { user: { type: 'Bot' } }
+  try {
+    expect(plan('opened')).toMatchObject({ run: 'true', full: 'true' })
+    expect(plan('synchronize')).toMatchObject({ run: 'true', full: 'false', cleared: false })
+    expect(plan('labeled')).toMatchObject({ run: 'true', full: 'true' })
+    for (const skipped of [{ draft: true }, bot, fork, { sender: 'Bot' }, { eventHead: 'old' }]) expect(plan('opened', skipped).run).toBe('false')
+    for (const asked of [{ draft: true }, bot, { sender: 'Bot' }]) expect(plan('labeled', asked).run).toBe('true')
+    expect(plan('labeled', fork).run).toBe('false')
+    expect(plan('labeled', { eventHead: 'old' }).run).toBe('false')
+
+    const onRequest = true
+    for (const action of ['opened', 'ready_for_review', 'reopened']) expect(plan(action, { onRequest }).run).toBe('false')
+    expect(plan('synchronize', { onRequest })).toMatchObject({ run: 'false', cleared: true })
+    expect(plan('labeled', { onRequest, sender: 'Bot', eventHead: 'old' })).toMatchObject({ run: 'true', full: 'false', head: 'a' })
+    expect(plan('labeled', { onRequest, ...fork }).run).toBe('false')
+    expect(plan('submitted', { onRequest, event: 'pull_request_review' }).run).toBe('true')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
   }
 })
