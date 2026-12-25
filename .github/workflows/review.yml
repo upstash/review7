@@ -90,9 +90,10 @@ jobs:
             [ "$SENDER_TYPE" != Bot ] || run=false
           elif [ "$ACTION" != labeled ]; then
             { [ "$ON_REQUEST" = true ] || [ "$SENDER_TYPE" = Bot ] || [ "$(jq -r .user.type <<<"$pr")" = Bot ] || [ "$(jq -r .draft <<<"$pr")" = true ]; } && run=false
-          elif [ "$ON_REQUEST" = true ]; then
-            # Pushes start no run of their own here, so review the head as it is now.
-            full=false EVENT_HEAD=$head
+          else
+            # A push right after the label may start no review of its own, so review the head as it is now.
+            EVENT_HEAD=$head
+            [ "$ON_REQUEST" != true ] || full=false
           fi
           [ "$head" = "$EVENT_HEAD" ] || run=false
           if [ "$ACTION" = synchronize ]; then
@@ -258,7 +259,7 @@ jobs:
           fi
           prev="" skip=false
           if [ "$FULL" != true ]; then
-            for sha in $(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/commits" --paginate --jq '.[].sha' | tac); do
+            for sha in $(git -C "$GITHUB_WORKSPACE" rev-list --topo-order --max-count=250 "$HEAD" "^$BASE"); do
               check=$(gh api "repos/$GITHUB_REPOSITORY/commits/$sha/check-runs?check_name=Review7&filter=all&per_page=100" \
                 --jq '.check_runs | map(select(.app.slug == "github-actions" and .status == "completed" and (.external_id // "" | startswith("review7:" + env.PR + ":")))) | max_by(.id).id // empty')
               if [ -n "$check" ]; then prev=$sha; break; fi
@@ -584,6 +585,15 @@ jobs:
               // Older reviews also tracked questions; they count as findings now.
               const { questions = [], ...rest } = state
               state = { ...rest, bugs: [...state.bugs, ...questions] }
+              // A force-push back to this head may have brought fixed bugs back. Leave the check to the next review.
+              if (!result.check && state.rewrite != null) {
+                const { repository } = await github.graphql(`query($owner:String!, $repo:String!, $number:Int!) {
+                  repository(owner:$owner, name:$repo) { pullRequest(number:$number) {
+                    timelineItems(last:1, itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]) { nodes { ... on HeadRefForcePushedEvent { id } } }
+                  } }
+                }`, { ...repo, number })
+                if ((repository.pullRequest.timelineItems.nodes[0]?.id ?? '') !== state.rewrite) return
+              }
               // Rebuild the findings line on every human decision, keeping the estimate and rationale.
               details = prior.output.summary.split('\n').slice(1).join('\n')
             } else {

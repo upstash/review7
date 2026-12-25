@@ -15,6 +15,7 @@ function fixture() {
   const edits = [], resolvers = {}, authors = {}
   const url = 'https://github.com/demo/app/pull/7'
   const pr = { head: { sha: 'a' }, state: 'open' }
+  const pushes = []
   const github = {
     rest: {
       pulls: {
@@ -63,6 +64,7 @@ function fixture() {
     },
     paginate: (fn, args) => fn(args),
     graphql(query, { id }) {
+      if (query.includes('HEAD_REF_FORCE_PUSHED_EVENT')) return { repository: { pullRequest: { timelineItems: { nodes: pushes.slice(-1) } } } }
       if (id) {
         const known = resolved.includes(id)
         expect(query.includes('unresolveReviewThread')).toBe(known)
@@ -81,7 +83,7 @@ function fixture() {
   }
   const core = { summary: { addRaw: () => ({ write() {} }) } }
   async function run(input, head = pr.head.sha, approved = '', declinable) {
-    const env = { ...workflow.env, HEAD: head, APPROVED: approved, PRIOR: JSON.stringify([4910314548, 2, 3, ...comments.map((_, i) => 4910314548 + i)]), EQUIVALENTS: JSON.stringify(equivalents) }
+    const env = { ...workflow.env, HEAD: head, APPROVED: approved, REWRITE: pushes.at(-1)?.id ?? '', PRIOR: JSON.stringify([4910314548, 2, 3, ...comments.map((_, i) => 4910314548 + i)]), EQUIVALENTS: JSON.stringify(equivalents) }
     env.DECLINABLE = declinable ? JSON.stringify(declinable) : env.PRIOR
     if (input?.check) env.OUT = JSON.stringify(input)
     else if (input) {
@@ -92,7 +94,7 @@ function fixture() {
     await record(github, context, { env }, core)
     return checks.at(-1)
   }
-  return { github, context, labels, edits, reviews, checks, resolved, comments, pr, run, equivalents, fallbacks, bulk, summaries, resolvers, authors }
+  return { github, context, labels, edits, reviews, checks, resolved, comments, pr, pushes, run, equivalents, fallbacks, bulk, summaries, resolvers, authors }
 }
 
 const approval = { user: { type: 'User', id: 2 }, state: 'APPROVED', commit_id: 'a' }
@@ -312,8 +314,7 @@ test('Git recognizes clean base merges, not manual merge edits or new feature br
         *graphql*) echo '{"id":4910314548,"resolved":true,"comments":[{"user":"github-actions","type":"Bot","body":"bug"}]}' ;;
         *issues/*/comments*) echo '[[]]' ;;
         *check-runs/42*) echo 'review7:7:{"bugs":[4910314548],"questions":[],"rewrite":"rewrite1"}' ;;
-        *check-runs*) echo 42 ;;
-        *commits*) echo "$BEFORE" ;;
+        *"commits/$BEFORE/check-runs"*) echo 42 ;;
         *) : ;;
       esac
     }`
@@ -490,6 +491,20 @@ test('human decisions refresh thread links and change requests without a review'
   await run()
   expect(summaries[0].body).toContain('discussion_r4910314548')
   expect(summaries[0].body).not.toContain('Changes requested')
+})
+
+test('an approval after a rollback leaves the check to the next review', async () => {
+  const { run, reviews, resolved, pushes, labels } = fixture()
+  await run({ open_bugs: [4910314548] })
+  // Another commit fixed the finding, then a force-push went back to this one.
+  resolved.push('thread0')
+  pushes.push({ id: 'rewrite1' })
+  reviews.push(approval)
+  expect((await run()).conclusion).toBe('neutral')
+  expect([...labels]).toContain('review: needs fixes')
+  expect((await run({})).conclusion).toBe('success')
+  reviews.push({ ...approval, state: 'CHANGES_REQUESTED' })
+  expect((await run()).output.title).toBe('Changes requested')
 })
 
 test('closed PRs and superseded heads never overwrite the current summary', async () => {
@@ -725,7 +740,7 @@ test('the plan reviews every ready PR and push, or only labeled PRs with on-requ
     for (const skipped of [{ draft: true }, bot, fork, { sender: 'Bot' }, { eventHead: 'old' }]) expect(plan('opened', skipped).run).toBe('false')
     for (const asked of [{ draft: true }, bot, { sender: 'Bot' }]) expect(plan('labeled', asked).run).toBe('true')
     expect(plan('labeled', fork).run).toBe('false')
-    expect(plan('labeled', { eventHead: 'old' }).run).toBe('false')
+    expect(plan('labeled', { eventHead: 'old' })).toMatchObject({ run: 'true', full: 'true', head: 'a' })
 
     const onRequest = true
     for (const action of ['opened', 'ready_for_review', 'reopened']) expect(plan(action, { onRequest }).run).toBe('false')
