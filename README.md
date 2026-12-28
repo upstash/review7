@@ -41,7 +41,7 @@ Only Review7's own findings count. Copilot's and other people's comments don't a
 
 ## Add it to a repo
 
-Only private repos in the upstash org can call it: GitHub doesn't let a public repo use a workflow from a private one.
+Any repo in the upstash org can call it, public or private.
 
 `.github/workflows/review7.yml`:
 
@@ -99,9 +99,9 @@ install -d -m 700 "$CODEX_HOME"
 codex login --device-auth
 ```
 
-Run `python3 sync-session.py --sync upstash/review7` on that host for each caller (replace the repo name), initially and then hourly. It accepts only private repos in the upstash org. Use a trusted copy of the script, never code from a PR. The host needs Codex, Python 3 and a `gh` login that can set Actions secrets on the target repo. The script asks Codex to refresh expiring sessions and sends only a non-refreshable session to GitHub. If the device login is revoked, sign in again and repeat the sync.
+Run `python3 sync-session.py --sync upstash/review7` on that host for each caller (replace the repo name), initially and then hourly. It accepts only repos in the upstash org. Use a trusted copy of the script, never code from a PR. The host needs Codex, Python 3 and a `gh` login that can set Actions secrets on the target repo. The script asks Codex to refresh expiring sessions and sends only a non-refreshable session to GitHub. If the device login is revoked, sign in again and repeat the sync.
 
-Only enable this for private repos where everyone who can change Actions workflows is trusted with a temporary session. Never put the host's `auth.json` in GitHub.
+Only enable this for repos where everyone with write access is trusted with a temporary session, since they can change Actions workflows. PRs from forks never get it. Never put the host's `auth.json` in GitHub.
 
 ## How it stays safe
 

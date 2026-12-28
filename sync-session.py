@@ -54,13 +54,12 @@ def refresh():
 
 
 def check_repo(repo):
-    # Anyone can comment on a public repo's PRs, so its reviews must not run on this session.
     if not re.fullmatch(r'upstash/[\w.-]+', repo):
         raise SystemExit('Only repos in the upstash org can get the session.')
     info = json.loads(subprocess.run(['gh', 'api', f'repos/{repo}'], check=True, capture_output=True, text=True).stdout)
     # GitHub follows renames and transfers, so check where the name leads now.
-    if info['full_name'].lower() != repo.lower() or info['visibility'] != 'private':
-        raise SystemExit(f'{repo} is not a private upstash repo.')
+    if info['full_name'].lower() != repo.lower():
+        raise SystemExit(f'{repo} is not an upstash repo.')
 
 
 def sync(repo):
